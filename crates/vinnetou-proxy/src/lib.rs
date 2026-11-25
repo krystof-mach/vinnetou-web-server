@@ -1,0 +1,120 @@
+#![forbid(unsafe_code)]
+//! Vinnetou Reverse Proxy, Load Balancer, WebSocket tunneling, and FastCGI/SCGI/uWSGI client.
+
+pub mod balancer;
+pub mod fastcgi;
+pub mod http_proxy;
+
+pub use balancer::{
+    BackendLease, BackendNode, BalancerRegistry, CircuitState, UpstreamPoolRuntime,
+};
+pub use fastcgi::{
+    build_fastcgi_request_stream, decode_fastcgi_records, encode_fastcgi_name_value,
+    encode_fastcgi_record, encode_scgi_request, encode_uwsgi_packet, execute_fastcgi,
+    execute_scgi, execute_uwsgi, parse_cgi_stdout_to_response, FastCgiOutput,
+};
+pub use http_proxy::{
+    forward_http_request, is_websocket_upgrade, parse_http1_response, tunnel_websocket,
+    ProxiedResponse,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::net::{IpAddr, Ipv4Addr};
+    use vinnetou_config::{
+        BackendServerConfig, CircuitBreakerConfig, HealthCheckConfig, LoadBalanceStrategy,
+        UpstreamPoolConfig,
+    };
+
+    #[test]
+    fn load_balancer_strategies_and_circuit_breaker() {
+        let pool_cfg = UpstreamPoolConfig {
+            name: "api".into(),
+            strategy: LoadBalanceStrategy::RoundRobin,
+            servers: vec![
+                BackendServerConfig {
+                    address: "127.0.0.1:3001".into(),
+                    weight: 1,
+                    enabled: true,
+                },
+                BackendServerConfig {
+                    address: "127.0.0.1:3002".into(),
+                    weight: 2,
+                    enabled: true,
+                },
+            ],
+            circuit_breaker: CircuitBreakerConfig {
+                enabled: true,
+                failure_threshold: 2,
+                open_duration_secs: 30,
+            },
+            health_check: HealthCheckConfig::default(),
+            ..UpstreamPoolConfig::default()
+        };
+
+        let pool = UpstreamPoolRuntime::from_config(pool_cfg);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+
+        let l1 = pool.select_backend(ip, &[]).unwrap();
+        let addr1 = l1.node.address.clone();
+        drop(l1);
+        let l2 = pool.select_backend(ip, &[]).unwrap();
+        assert_ne!(addr1, l2.node.address);
+
+        // Trip circuit breaker on node 0
+        pool.nodes()[0].record_failure(2, true);
+        pool.nodes()[0].record_failure(2, true);
+        for _ in 0..4 {
+            let lease = pool.select_backend(ip, &[]).unwrap();
+            assert_eq!(lease.node.address, "127.0.0.1:3002");
+        }
+    }
+
+    #[test]
+    fn fastcgi_record_encode_and_decode_roundtrip() {
+        let mut params = BTreeMap::new();
+        params.insert("REQUEST_METHOD".into(), "GET".into());
+        params.insert("SCRIPT_FILENAME".into(), "/var/www/index.php".into());
+
+        let req_bytes = build_fastcgi_request_stream(1, &params, b"hello=world");
+        assert!(req_bytes.len() > 24);
+        assert_eq!(req_bytes[0], fastcgi::FCGI_VERSION_1);
+        assert_eq!(req_bytes[1], fastcgi::FCGI_BEGIN_REQUEST);
+
+        // Construct mock FastCGI server response records
+        let mut resp_wire = Vec::new();
+        resp_wire.extend_from_slice(&encode_fastcgi_record(
+            fastcgi::FCGI_STDOUT,
+            1,
+            b"Status: 201 Created\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}",
+        ));
+        resp_wire.extend_from_slice(&encode_fastcgi_record(
+            fastcgi::FCGI_END_REQUEST,
+            1,
+            &[0, 0, 0, 0, 0, 0, 0, 0],
+        ));
+
+        let decoded = decode_fastcgi_records(&resp_wire).unwrap();
+        assert_eq!(decoded.app_status, 0);
+        let http_resp = parse_cgi_stdout_to_response(&decoded.stdout);
+        assert_eq!(http_resp.status, 201);
+        assert_eq!(http_resp.body, br#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn scgi_and_uwsgi_encoders_produce_valid_frames() {
+        let mut vars = BTreeMap::new();
+        vars.insert("REQUEST_METHOD".into(), "POST".into());
+        let scgi = encode_scgi_request(&vars, b"abc");
+        let scgi_str = String::from_utf8_lossy(&scgi);
+        assert!(scgi_str.contains("CONTENT_LENGTH\03\0"));
+        assert!(scgi_str.ends_with(",abc"));
+
+        let uwsgi = encode_uwsgi_packet(&vars, b"xyz");
+        assert_eq!(uwsgi[0], 0);
+        assert_eq!(uwsgi[3], 0);
+        assert!(uwsgi.ends_with(b"xyz"));
+    }
+}

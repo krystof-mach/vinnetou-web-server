@@ -1,0 +1,2100 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "AccessLogConfig": {
+      "description": "Non-blocking buffered access log settings.",
+      "properties": {
+        "buffer_capacity": {
+          "default": 4096,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "format": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AccessLogFormat"
+            }
+          ],
+          "default": "json"
+        },
+        "path": {
+          "default": "stdout",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "AccessLogFormat": {
+      "description": "Access log wire format.",
+      "enum": [
+        "json",
+        "apache_combined",
+        "apache_common"
+      ],
+      "type": "string"
+    },
+    "AcmeChallengeType": {
+      "description": "ACME challenge method.",
+      "enum": [
+        "http01",
+        "tls_alpn01",
+        "dns01"
+      ],
+      "type": "string"
+    },
+    "AcmeConfig": {
+      "description": "Automated ACME certificate issuance/renewal configuration (`tls.mode = \"auto\"`).",
+      "properties": {
+        "challenge": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AcmeChallengeType"
+            }
+          ],
+          "default": "http01"
+        },
+        "directory_url": {
+          "default": "https://acme-v02.api.letsencrypt.org/directory",
+          "type": "string"
+        },
+        "dns_provider": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "email": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "renew_before_days": {
+          "default": 30,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "staging": {
+          "default": false,
+          "type": "boolean"
+        },
+        "storage_dir": {
+          "default": ".vinnetou-data/acme",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "AdminUiSection": {
+      "description": "Strictly-local embedded Web GUI (`vinnetou-ui`) settings.",
+      "properties": {
+        "allow_remote": {
+          "default": false,
+          "type": "boolean"
+        },
+        "auth_token": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bind_addr": {
+          "default": "127.0.0.1:9090",
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "unix_socket": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AuthConfig": {
+      "description": "Authentication & CIDR IP access control settings.",
+      "properties": {
+        "basic_realm": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "basic_users": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/BasicAuthUser"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "forward_auth": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ForwardAuthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "ip_allowlist": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ip_denylist": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "jwt": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/JwtAuthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "type": "object"
+    },
+    "AutoIndexConfig": {
+      "description": "Directory listing settings.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "format": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AutoIndexFormat"
+            }
+          ],
+          "default": "html"
+        },
+        "show_hidden": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "AutoIndexFormat": {
+      "description": "Directory listing format (`mod_autoindex` replacement).",
+      "enum": [
+        "html",
+        "json"
+      ],
+      "type": "string"
+    },
+    "BackendServerConfig": {
+      "description": "Single upstream backend target.",
+      "properties": {
+        "address": {
+          "type": "string"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "weight": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
+    "BasicAuthUser": {
+      "description": "Static Basic Auth user entry (`password` may be plaintext or `sha256:<hex>`).",
+      "properties": {
+        "password": {
+          "type": "string"
+        },
+        "username": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "password",
+        "username"
+      ],
+      "type": "object"
+    },
+    "CircuitBreakerConfig": {
+      "description": "Circuit breaker thresholds.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "failure_threshold": {
+          "default": 5,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "open_duration_secs": {
+          "default": 30,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "CompressionConfig": {
+      "description": "Content compression negotiation settings.",
+      "properties": {
+        "brotli": {
+          "default": true,
+          "type": "boolean"
+        },
+        "deflate": {
+          "default": true,
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "gzip": {
+          "default": true,
+          "type": "boolean"
+        },
+        "level": {
+          "default": 5,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "min_size_bytes": {
+          "default": 512,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "precompressed_files": {
+          "default": true,
+          "type": "boolean"
+        },
+        "zstd": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "CustomTlsConfig": {
+      "description": "Bring-your-own certificate configuration (`tls.mode = \"custom\"`).",
+      "properties": {
+        "cert_file": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_ca_file": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key_file": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "watch_reload": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "DotfileConfig": {
+      "description": "Sensitive dotfile / hidden file exposure protection.",
+      "properties": {
+        "allow_patterns": {
+          "default": [
+            ".well-known/*"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "blocked_patterns": {
+          "default": [
+            ".git*",
+            ".env*",
+            ".htaccess",
+            ".vinnetou.toml",
+            "*.bak",
+            "*.swp"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ErrorLogConfig": {
+      "description": "Error log level & destination.",
+      "properties": {
+        "level": {
+          "default": "info",
+          "type": "string"
+        },
+        "path": {
+          "default": "stderr",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "ForwardAuthConfig": {
+      "description": "Subrequest authentication to an external identity provider.",
+      "properties": {
+        "copy_headers": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "timeout_ms": {
+          "default": 3000,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "type": "object"
+    },
+    "HeaderOp": {
+      "description": "Header manipulation operation (`mod_headers` replacement).",
+      "enum": [
+        "set",
+        "add",
+        "append",
+        "unset"
+      ],
+      "type": "string"
+    },
+    "HeaderRuleConfig": {
+      "description": "Request/response header rule.",
+      "properties": {
+        "condition_header": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "op": {
+          "$ref": "#/definitions/HeaderOp"
+        },
+        "target": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/HeaderTarget"
+            }
+          ],
+          "default": "response"
+        },
+        "value": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "op"
+      ],
+      "type": "object"
+    },
+    "HeaderTarget": {
+      "description": "Direction of a header rule.",
+      "enum": [
+        "request",
+        "response"
+      ],
+      "type": "string"
+    },
+    "HealthCheckConfig": {
+      "description": "Active/passive health check configuration.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "healthy_threshold": {
+          "default": 2,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "interval_secs": {
+          "default": 10,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "path": {
+          "default": "/healthz",
+          "type": "string"
+        },
+        "timeout_ms": {
+          "default": 1500,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "unhealthy_threshold": {
+          "default": 3,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "HookStage": {
+      "description": "Lifecycle stages at which a plugin can intercept or augment traffic.",
+      "enum": [
+        "on_connection",
+        "on_request_headers",
+        "on_request_body",
+        "on_route_match",
+        "on_upstream_select",
+        "on_response_headers",
+        "on_response_body",
+        "on_access_log"
+      ],
+      "type": "string"
+    },
+    "HstsConfig": {
+      "description": "HTTP Strict Transport Security header policy.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "include_subdomains": {
+          "default": true,
+          "type": "boolean"
+        },
+        "max_age_secs": {
+          "default": 31536000,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "preload": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "IoEngineMode": {
+      "description": "Async I/O backend preference.",
+      "enum": [
+        "auto",
+        "tokio",
+        "io_uring"
+      ],
+      "type": "string"
+    },
+    "JwtAuthConfig": {
+      "description": "Bearer / HMAC-SHA256 JWT authentication settings.",
+      "properties": {
+        "audience": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hs256_secret": {
+          "type": "string"
+        },
+        "issuer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "hs256_secret"
+      ],
+      "type": "object"
+    },
+    "LicenseSection": {
+      "description": "Offline commercial Pro license configuration (`[license]`).",
+      "properties": {
+        "key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "public_key_b64": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "LoadBalanceStrategy": {
+      "description": "Load-balancing algorithm.",
+      "enum": [
+        "round_robin",
+        "least_connections",
+        "ip_hash",
+        "weighted"
+      ],
+      "type": "string"
+    },
+    "LocalCaConfig": {
+      "description": "Internal Root CA PKI settings (`tls.mode = \"local\"`).",
+      "properties": {
+        "auto_trust_os": {
+          "default": false,
+          "type": "boolean"
+        },
+        "common_name": {
+          "default": "Vinnetou Local Development Root CA",
+          "type": "string"
+        },
+        "organization": {
+          "default": "Vinnetou Local PKI",
+          "type": "string"
+        },
+        "storage_dir": {
+          "default": ".vinnetou-data/local-ca",
+          "type": "string"
+        },
+        "validity_days": {
+          "default": 3650,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "ObservabilitySection": {
+      "description": "Observability, logging, Prometheus, and OpenTelemetry configuration.",
+      "properties": {
+        "access_log": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AccessLogConfig"
+            }
+          ],
+          "default": {
+            "buffer_capacity": 4096,
+            "enabled": true,
+            "format": "json",
+            "path": "stdout"
+          }
+        },
+        "error_log": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ErrorLogConfig"
+            }
+          ],
+          "default": {
+            "level": "info",
+            "path": "stderr"
+          }
+        },
+        "opentelemetry": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/OpenTelemetryConfig"
+            }
+          ],
+          "default": {
+            "enabled": false,
+            "endpoint": "http://127.0.0.1:4318/v1/traces",
+            "sample_rate_percent": 10,
+            "service_name": "vinnetou"
+          }
+        },
+        "prometheus": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PrometheusConfig"
+            }
+          ],
+          "default": {
+            "enabled": true,
+            "path": "/metrics"
+          }
+        }
+      },
+      "type": "object"
+    },
+    "OpenTelemetryConfig": {
+      "description": "OpenTelemetry tracing export settings.",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "endpoint": {
+          "default": "http://127.0.0.1:4318/v1/traces",
+          "type": "string"
+        },
+        "sample_rate_percent": {
+          "default": 10,
+          "format": "uint8",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "service_name": {
+          "default": "vinnetou",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "PathTraversalConfig": {
+      "description": "Path traversal and canonicalization escape protections.",
+      "properties": {
+        "block_encoded_traversal": {
+          "default": true,
+          "type": "boolean"
+        },
+        "block_null_bytes": {
+          "default": true,
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "PluginEntryConfig": {
+      "description": "Installed or inline plugin entry in `vinnetou.toml`.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "hooks": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/HookStage"
+          },
+          "type": "array"
+        },
+        "id": {
+          "type": "string"
+        },
+        "lua_inline": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settings": {
+          "default": null
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "PrometheusConfig": {
+      "description": "Prometheus `/metrics` endpoint settings.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "path": {
+          "default": "/metrics",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "RateLimitConfig": {
+      "description": "Adaptive GCRA rate limiting and concurrent connection throttling.",
+      "properties": {
+        "burst": {
+          "default": 200,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "exempt_cidrs": {
+          "default": [
+            "127.0.0.1/32",
+            "::1/128"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_concurrent_per_ip": {
+          "default": 128,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "requests_per_second": {
+          "default": 100,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "RewriteRuleConfig": {
+      "description": "Regex URL rewrite or redirect rule (`mod_rewrite` replacement).",
+      "properties": {
+        "pattern": {
+          "type": "string"
+        },
+        "redirect_status": {
+          "default": null,
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "replacement": {
+          "type": "string"
+        },
+        "stop": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "pattern",
+        "replacement"
+      ],
+      "type": "object"
+    },
+    "RouteConfig": {
+      "description": "Radix-router route rule inside a Virtual Host.",
+      "properties": {
+        "handler": {
+          "$ref": "#/definitions/RouteHandlerConfig"
+        },
+        "headers": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/HeaderRuleConfig"
+          },
+          "type": "array"
+        },
+        "lua_script": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "methods": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "path": {
+          "type": "string"
+        },
+        "rewrites": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/RewriteRuleConfig"
+          },
+          "type": "array"
+        },
+        "security": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SecurityOverrideConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "handler",
+        "path"
+      ],
+      "type": "object"
+    },
+    "RouteHandlerConfig": {
+      "description": "Route action target.",
+      "oneOf": [
+        {
+          "properties": {
+            "root_dir": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "strip_prefix": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "static"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "preserve_host": {
+              "type": "boolean"
+            },
+            "strip_prefix": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "proxy"
+              ],
+              "type": "string"
+            },
+            "upstream": {
+              "type": "string"
+            },
+            "websocket": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "preserve_host",
+            "type",
+            "upstream",
+            "websocket"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "document_root": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "index_script": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "enum": [
+                "fast_cgi"
+              ],
+              "type": "string"
+            },
+            "upstream": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "upstream"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "location": {
+              "type": "string"
+            },
+            "status": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "redirect"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "location",
+            "status",
+            "type"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "body": {
+              "type": "string"
+            },
+            "content_type": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "format": "uint16",
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "type": {
+              "enum": [
+                "respond"
+              ],
+              "type": "string"
+            }
+          },
+          "required": [
+            "body",
+            "status",
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SecurityHeadersConfig": {
+      "description": "Individually toggleable default HTTP security headers and server banner masking.",
+      "properties": {
+        "content_security_policy": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "custom_server_banner": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "referrer_policy": {
+          "default": "strict-origin-when-cross-origin",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "server_banner_masking": {
+          "default": true,
+          "type": "boolean"
+        },
+        "strict_transport_security": {
+          "default": true,
+          "type": "boolean"
+        },
+        "x_content_type_options": {
+          "default": true,
+          "type": "boolean"
+        },
+        "x_frame_options": {
+          "default": "SAMEORIGIN",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "SecurityOverrideConfig": {
+      "description": "Optional security overrides usable at VirtualHost, Route, or `.vinnetou.toml` scope.",
+      "properties": {
+        "auth": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AuthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "default_security_headers": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SecurityHeadersConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "dotfile_protection": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DotfileConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "path_traversal_protection": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PathTraversalConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rate_limiting": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RateLimitConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "size_limits": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SizeLimitsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "slowloris_protection": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SlowlorisConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "waf": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/WafConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "type": "object"
+    },
+    "SecuritySection": {
+      "description": "Granular \"Secure-by-Default\" security shield settings.",
+      "properties": {
+        "auth": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AuthConfig"
+            }
+          ],
+          "default": {
+            "basic_realm": null,
+            "basic_users": [],
+            "enabled": false,
+            "forward_auth": null,
+            "ip_allowlist": [],
+            "ip_denylist": [],
+            "jwt": null
+          }
+        },
+        "default_security_headers": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SecurityHeadersConfig"
+            }
+          ],
+          "default": {
+            "content_security_policy": null,
+            "custom_server_banner": null,
+            "enabled": true,
+            "referrer_policy": "strict-origin-when-cross-origin",
+            "server_banner_masking": true,
+            "strict_transport_security": true,
+            "x_content_type_options": true,
+            "x_frame_options": "SAMEORIGIN"
+          }
+        },
+        "dotfile_protection": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/DotfileConfig"
+            }
+          ],
+          "default": {
+            "allow_patterns": [
+              ".well-known/*"
+            ],
+            "blocked_patterns": [
+              ".git*",
+              ".env*",
+              ".htaccess",
+              ".vinnetou.toml",
+              "*.bak",
+              "*.swp"
+            ],
+            "enabled": true
+          }
+        },
+        "path_traversal_protection": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PathTraversalConfig"
+            }
+          ],
+          "default": {
+            "block_encoded_traversal": true,
+            "block_null_bytes": true,
+            "enabled": true
+          }
+        },
+        "rate_limiting": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RateLimitConfig"
+            }
+          ],
+          "default": {
+            "burst": 200,
+            "enabled": true,
+            "exempt_cidrs": [
+              "127.0.0.1/32",
+              "::1/128"
+            ],
+            "max_concurrent_per_ip": 128,
+            "requests_per_second": 100
+          }
+        },
+        "size_limits": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SizeLimitsConfig"
+            }
+          ],
+          "default": {
+            "enabled": true,
+            "max_body_bytes": 10485760,
+            "max_header_bytes": 16384,
+            "max_uri_bytes": 8192
+          }
+        },
+        "slowloris_protection": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SlowlorisConfig"
+            }
+          ],
+          "default": {
+            "enabled": true,
+            "header_read_timeout_secs": 5,
+            "min_throughput_bps": 100
+          }
+        },
+        "waf": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/WafConfig"
+            }
+          ],
+          "default": {
+            "bad_bots": true,
+            "custom_patterns": [],
+            "inspect_body_bytes": 65536,
+            "mode": "standard",
+            "path_injection": true,
+            "rce": true,
+            "sqli": true,
+            "xss": true
+          }
+        }
+      },
+      "type": "object"
+    },
+    "ServerSection": {
+      "description": "Global server listener, worker runtime, and `include` configuration.",
+      "properties": {
+        "graceful_shutdown_secs": {
+          "default": 15,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "http3_enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "https_listen": {
+          "default": "0.0.0.0:8443",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "includes": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "io_engine": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/IoEngineMode"
+            }
+          ],
+          "default": "auto"
+        },
+        "keep_alive_timeout_secs": {
+          "default": 65,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "listen": {
+          "default": "0.0.0.0:8080",
+          "type": "string"
+        },
+        "max_connections": {
+          "default": 100000,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "workers": {
+          "default": 0,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "SizeLimitsConfig": {
+      "description": "Request URI, header, and body size boundaries.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "max_body_bytes": {
+          "default": 10485760,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_header_bytes": {
+          "default": 16384,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_uri_bytes": {
+          "default": 8192,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "SlowlorisConfig": {
+      "description": "Slowloris and slow-read mitigation configuration.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "header_read_timeout_secs": {
+          "default": 5,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "min_throughput_bps": {
+          "default": 100,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "TlsMode": {
+      "description": "Universal TLS mode (`auto`, `local`, `custom`, or `off`).",
+      "enum": [
+        "auto",
+        "local",
+        "custom",
+        "off"
+      ],
+      "type": "string"
+    },
+    "TlsSection": {
+      "description": "Complete TLS/HTTPS engine settings (global or per-VHost).",
+      "properties": {
+        "acme": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AcmeConfig"
+            }
+          ],
+          "default": {
+            "challenge": "http01",
+            "directory_url": "https://acme-v02.api.letsencrypt.org/directory",
+            "dns_provider": null,
+            "email": null,
+            "renew_before_days": 30,
+            "staging": false,
+            "storage_dir": ".vinnetou-data/acme"
+          }
+        },
+        "cipher_suites": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "custom": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/CustomTlsConfig"
+            }
+          ],
+          "default": {
+            "cert_file": null,
+            "client_ca_file": null,
+            "key_file": null,
+            "watch_reload": false
+          }
+        },
+        "hsts": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/HstsConfig"
+            }
+          ],
+          "default": {
+            "enabled": true,
+            "include_subdomains": true,
+            "max_age_secs": 31536000,
+            "preload": false
+          }
+        },
+        "http_to_https_redirect": {
+          "default": false,
+          "type": "boolean"
+        },
+        "local_ca": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/LocalCaConfig"
+            }
+          ],
+          "default": {
+            "auto_trust_os": false,
+            "common_name": "Vinnetou Local Development Root CA",
+            "organization": "Vinnetou Local PKI",
+            "storage_dir": ".vinnetou-data/local-ca",
+            "validity_days": 3650
+          }
+        },
+        "max_version": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TlsVersion"
+            }
+          ],
+          "default": "1.3"
+        },
+        "min_version": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TlsVersion"
+            }
+          ],
+          "default": "1.2"
+        },
+        "mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TlsMode"
+            }
+          ],
+          "default": "local"
+        },
+        "ocsp_stapling": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "TlsVersion": {
+      "description": "Supported TLS protocol versions.",
+      "enum": [
+        "1.2",
+        "1.3"
+      ],
+      "type": "string"
+    },
+    "UpstreamPoolConfig": {
+      "description": "Upstream pool configuration.",
+      "properties": {
+        "circuit_breaker": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/CircuitBreakerConfig"
+            }
+          ],
+          "default": {
+            "enabled": true,
+            "failure_threshold": 5,
+            "open_duration_secs": 30
+          }
+        },
+        "connect_timeout_ms": {
+          "default": 2000,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "health_check": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/HealthCheckConfig"
+            }
+          ],
+          "default": {
+            "enabled": true,
+            "healthy_threshold": 2,
+            "interval_secs": 10,
+            "path": "/healthz",
+            "timeout_ms": 1500,
+            "unhealthy_threshold": 3
+          }
+        },
+        "name": {
+          "default": "default_backend",
+          "type": "string"
+        },
+        "protocol": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/UpstreamProtocol"
+            }
+          ],
+          "default": "http1"
+        },
+        "request_timeout_ms": {
+          "default": 30000,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "retries": {
+          "default": 1,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "servers": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/BackendServerConfig"
+          },
+          "type": "array"
+        },
+        "strategy": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/LoadBalanceStrategy"
+            }
+          ],
+          "default": "round_robin"
+        }
+      },
+      "type": "object"
+    },
+    "UpstreamProtocol": {
+      "description": "Backend wire protocol supported by upstream pools.",
+      "enum": [
+        "http1",
+        "http2",
+        "grpc",
+        "fast_cgi",
+        "scgi",
+        "uwsgi",
+        "web_socket"
+      ],
+      "type": "string"
+    },
+    "VirtualHostConfig": {
+      "description": "Virtual Host definition (name-based and IP-based).",
+      "properties": {
+        "allow_directory_overrides": {
+          "default": true,
+          "type": "boolean"
+        },
+        "autoindex": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AutoIndexConfig"
+            }
+          ],
+          "default": {
+            "enabled": false,
+            "format": "html",
+            "show_hidden": false
+          }
+        },
+        "compression": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/CompressionConfig"
+            }
+          ],
+          "default": {
+            "brotli": true,
+            "deflate": true,
+            "enabled": true,
+            "gzip": true,
+            "level": 5,
+            "min_size_bytes": 512,
+            "precompressed_files": true,
+            "zstd": true
+          }
+        },
+        "domains": {
+          "default": [
+            "localhost",
+            "127.0.0.1"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "error_pages": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "headers": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/HeaderRuleConfig"
+          },
+          "type": "array"
+        },
+        "id": {
+          "default": "default",
+          "type": "string"
+        },
+        "index_files": {
+          "default": [
+            "index.html",
+            "index.htm"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "listen_ips": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rewrites": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/RewriteRuleConfig"
+          },
+          "type": "array"
+        },
+        "root_dir": {
+          "default": "./public",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "routes": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/RouteConfig"
+          },
+          "type": "array"
+        },
+        "security": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SecurityOverrideConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TlsSection"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "type": "object"
+    },
+    "WafConfig": {
+      "description": "Built-in lightweight Aho-Corasick + Regex WAF ruleset toggles.",
+      "properties": {
+        "bad_bots": {
+          "default": true,
+          "type": "boolean"
+        },
+        "custom_patterns": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "inspect_body_bytes": {
+          "default": 65536,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/WafMode"
+            }
+          ],
+          "default": "standard"
+        },
+        "path_injection": {
+          "default": true,
+          "type": "boolean"
+        },
+        "rce": {
+          "default": true,
+          "type": "boolean"
+        },
+        "sqli": {
+          "default": true,
+          "type": "boolean"
+        },
+        "xss": {
+          "default": true,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "WafMode": {
+      "description": "Web Application Firewall operating mode.",
+      "enum": [
+        "off",
+        "detect",
+        "standard",
+        "strict"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Top-level `vinnetou.toml` configuration model.",
+  "properties": {
+    "admin_ui": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/AdminUiSection"
+        }
+      ],
+      "default": {
+        "allow_remote": false,
+        "auth_token": null,
+        "bind_addr": "127.0.0.1:9090",
+        "enabled": true,
+        "unix_socket": null
+      }
+    },
+    "license": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/LicenseSection"
+        }
+      ],
+      "default": {
+        "key": null,
+        "public_key_b64": null
+      }
+    },
+    "observability": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ObservabilitySection"
+        }
+      ],
+      "default": {
+        "access_log": {
+          "buffer_capacity": 4096,
+          "enabled": true,
+          "format": "json",
+          "path": "stdout"
+        },
+        "error_log": {
+          "level": "info",
+          "path": "stderr"
+        },
+        "opentelemetry": {
+          "enabled": false,
+          "endpoint": "http://127.0.0.1:4318/v1/traces",
+          "sample_rate_percent": 10,
+          "service_name": "vinnetou"
+        },
+        "prometheus": {
+          "enabled": true,
+          "path": "/metrics"
+        }
+      }
+    },
+    "plugins": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/PluginEntryConfig"
+      },
+      "type": "array"
+    },
+    "security": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/SecuritySection"
+        }
+      ],
+      "default": {
+        "auth": {
+          "basic_realm": null,
+          "basic_users": [],
+          "enabled": false,
+          "forward_auth": null,
+          "ip_allowlist": [],
+          "ip_denylist": [],
+          "jwt": null
+        },
+        "default_security_headers": {
+          "content_security_policy": null,
+          "custom_server_banner": null,
+          "enabled": true,
+          "referrer_policy": "strict-origin-when-cross-origin",
+          "server_banner_masking": true,
+          "strict_transport_security": true,
+          "x_content_type_options": true,
+          "x_frame_options": "SAMEORIGIN"
+        },
+        "dotfile_protection": {
+          "allow_patterns": [
+            ".well-known/*"
+          ],
+          "blocked_patterns": [
+            ".git*",
+            ".env*",
+            ".htaccess",
+            ".vinnetou.toml",
+            "*.bak",
+            "*.swp"
+          ],
+          "enabled": true
+        },
+        "path_traversal_protection": {
+          "block_encoded_traversal": true,
+          "block_null_bytes": true,
+          "enabled": true
+        },
+        "rate_limiting": {
+          "burst": 200,
+          "enabled": true,
+          "exempt_cidrs": [
+            "127.0.0.1/32",
+            "::1/128"
+          ],
+          "max_concurrent_per_ip": 128,
+          "requests_per_second": 100
+        },
+        "size_limits": {
+          "enabled": true,
+          "max_body_bytes": 10485760,
+          "max_header_bytes": 16384,
+          "max_uri_bytes": 8192
+        },
+        "slowloris_protection": {
+          "enabled": true,
+          "header_read_timeout_secs": 5,
+          "min_throughput_bps": 100
+        },
+        "waf": {
+          "bad_bots": true,
+          "custom_patterns": [],
+          "inspect_body_bytes": 65536,
+          "mode": "standard",
+          "path_injection": true,
+          "rce": true,
+          "sqli": true,
+          "xss": true
+        }
+      }
+    },
+    "server": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ServerSection"
+        }
+      ],
+      "default": {
+        "graceful_shutdown_secs": 15,
+        "http3_enabled": true,
+        "https_listen": "0.0.0.0:8443",
+        "includes": [],
+        "io_engine": "auto",
+        "keep_alive_timeout_secs": 65,
+        "listen": "0.0.0.0:8080",
+        "max_connections": 100000,
+        "workers": 0
+      }
+    },
+    "tls": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/TlsSection"
+        }
+      ],
+      "default": {
+        "acme": {
+          "challenge": "http01",
+          "directory_url": "https://acme-v02.api.letsencrypt.org/directory",
+          "dns_provider": null,
+          "email": null,
+          "renew_before_days": 30,
+          "staging": false,
+          "storage_dir": ".vinnetou-data/acme"
+        },
+        "cipher_suites": [],
+        "custom": {
+          "cert_file": null,
+          "client_ca_file": null,
+          "key_file": null,
+          "watch_reload": false
+        },
+        "hsts": {
+          "enabled": true,
+          "include_subdomains": true,
+          "max_age_secs": 31536000,
+          "preload": false
+        },
+        "http_to_https_redirect": false,
+        "local_ca": {
+          "auto_trust_os": false,
+          "common_name": "Vinnetou Local Development Root CA",
+          "organization": "Vinnetou Local PKI",
+          "storage_dir": ".vinnetou-data/local-ca",
+          "validity_days": 3650
+        },
+        "max_version": "1.3",
+        "min_version": "1.2",
+        "mode": "local",
+        "ocsp_stapling": true
+      }
+    },
+    "upstreams": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/UpstreamPoolConfig"
+      },
+      "type": "array"
+    },
+    "vhosts": {
+      "default": [
+        {
+          "allow_directory_overrides": true,
+          "autoindex": {
+            "enabled": false,
+            "format": "html",
+            "show_hidden": false
+          },
+          "compression": {
+            "brotli": true,
+            "deflate": true,
+            "enabled": true,
+            "gzip": true,
+            "level": 5,
+            "min_size_bytes": 512,
+            "precompressed_files": true,
+            "zstd": true
+          },
+          "domains": [
+            "localhost",
+            "127.0.0.1"
+          ],
+          "error_pages": {},
+          "headers": [],
+          "id": "default",
+          "index_files": [
+            "index.html",
+            "index.htm"
+          ],
+          "listen_ips": [],
+          "rewrites": [],
+          "root_dir": "./public",
+          "routes": [],
+          "security": null,
+          "tls": null
+        }
+      ],
+      "items": {
+        "$ref": "#/definitions/VirtualHostConfig"
+      },
+      "type": "array"
+    }
+  },
+  "title": "VinnetouConfig",
+  "type": "object"
+}

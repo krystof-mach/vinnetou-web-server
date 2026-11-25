@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Vinnetou Web Server</title>
+  <style>
+    body { font-family: "Inter", system-ui, -apple-system, sans-serif; background: #090d16; color: #e2e8f0; display: grid; place-items: center; min-height: 100vh; margin: 0; }
+    .box { max-width: 660px; padding: 2.25rem; background: #141d2f; border: 1px solid #24324a; border-radius: 10px; box-shadow: 0 20px 50px rgba(0,0,0,.4); }
+    .tag { display: inline-block; font-size: .72rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #60a5fa; background: rgba(59,130,246,.14); border: 1px solid rgba(59,130,246,.35); padding: .2rem .55rem; border-radius: 4px; margin-bottom: .75rem; }
+    h1 { margin: 0 0 .5rem; font-size: 1.5rem; color: #f8fafc; }
+    p { color: #8b9bb4; margin-top: 0; }
+    ul { padding-left: 1.15rem; line-height: 1.8; }
+    code { font-family: ui-monospace, Consolas, monospace; background: #090d16; border: 1px solid #24324a; padding: .15rem .4rem; border-radius: 4px; font-size: .86rem; color: #93c5fd; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <div class="tag">ACTIVE RUNTIME</div>
+    <h1>Vinnetou HTTP &amp; Reverse Proxy Server</h1>
+    <p>Memory-safe Rust HTTP/1.1, HTTP/2 &amp; HTTP/3 Web Server, Reverse Proxy, and Security Shield.</p>
+    <ul>
+      <li>Local Control Plane GUI: <code>http://127.0.0.1:9090</code></li>
+      <li>Health Endpoint: <code>/healthz</code></li>
+      <li>Prometheus Metrics: <code>/metrics</code></li>
+      <li>Install Local HTTPS Trust CA: <code>vinnetou trust</code></li>
+    </ul>
+  </div>
+</body>
+</html>

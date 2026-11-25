@@ -1,0 +1,10 @@
+id = "hello-lua"
+name = "Hello World Lua Plugin"
+version = "0.1.0"
+author = "Vinnetou Community"
+description = "Starter Lua plugin injecting custom headers and logging requests"
+license_tier = "community_free"
+abi_version = 1
+runtime = "lua"
+entry_file = "plugin.lua"
+hooks = ["on_request_headers", "on_response_headers"]

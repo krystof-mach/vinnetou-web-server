@@ -1,0 +1,29 @@
+[server]
+listen = "0.0.0.0:8080"
+https_listen = "0.0.0.0:8443"
+http3_enabled = true
+workers = 0
+max_connections = 100000
+io_engine = "auto"
+
+[tls]
+mode = "local"
+
+[security.rate_limiting]
+enabled = false
+
+[security.waf]
+mode = "off"
+
+[[vhosts]]
+id = "bench"
+domains = ["localhost", "127.0.0.1"]
+root_dir = "/app/public"
+index_files = ["index.html"]
+allow_directory_overrides = false
+
+[observability.access_log]
+enabled = false
+
+[admin_ui]
+enabled = false

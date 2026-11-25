@@ -1,0 +1,1339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Vinnetou Control Plane</title>
+<style>
+  :root {
+    --bg: #090d16;
+    --surface: #0f1623;
+    --card: #141d2f;
+    --card-elevated: #192438;
+    --input-bg: #0b111d;
+    --border: #24324a;
+    --border-strong: #334666;
+    --text: #e2e8f0;
+    --text-bright: #f8fafc;
+    --muted: #8b9bb4;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --accent-soft: rgba(59, 130, 246, 0.14);
+    --ok: #10b981;
+    --ok-soft: rgba(16, 185, 129, 0.14);
+    --warn: #f59e0b;
+    --warn-soft: rgba(245, 158, 11, 0.14);
+    --err: #ef4444;
+    --err-soft: rgba(239, 68, 68, 0.14);
+    --pro: #a855f7;
+    --pro-soft: rgba(168, 85, 247, 0.16);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: "Inter", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: var(--sans);
+    background: var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+  code, pre, .mono { font-family: var(--mono); }
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* Top Command Header */
+  header {
+    height: 56px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 1.25rem;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 30;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: .75rem;
+  }
+  .logo-mark {
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: linear-gradient(135deg, #2563eb, #1d4ed8);
+    display: grid;
+    place-items: center;
+    color: #fff;
+    border: 1px solid rgba(255,255,255,.15);
+  }
+  .brand-title {
+    font-weight: 700;
+    font-size: .95rem;
+    letter-spacing: .04em;
+    color: var(--text-bright);
+  }
+  .brand-sub {
+    font-size: .72rem;
+    color: var(--muted);
+    letter-spacing: .08em;
+    font-weight: 600;
+    border-left: 1px solid var(--border);
+    padding-left: .75rem;
+  }
+  .status-pills {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+    margin-left: .5rem;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    font-size: .72rem;
+    font-weight: 600;
+    letter-spacing: .03em;
+    padding: .2rem .55rem;
+    border-radius: 4px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    color: var(--text);
+  }
+  .pill.ok { background: var(--ok-soft); border-color: rgba(16,185,129,.35); color: #34d399; }
+  .pill.warn { background: var(--warn-soft); border-color: rgba(245,158,11,.35); color: #fbbf24; }
+  .pill.err { background: var(--err-soft); border-color: rgba(239,68,68,.35); color: #f87171; }
+  .pill.pro { background: var(--pro-soft); border-color: rgba(168,85,247,.35); color: #c084fc; }
+  .pill.accent { background: var(--accent-soft); border-color: rgba(59,130,246,.35); color: #60a5fa; }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 8px rgba(16,185,129,.7);
+  }
+  .dot.offline { background: var(--err); box-shadow: none; }
+
+  .header-controls {
+    display: flex;
+    align-items: center;
+    gap: .55rem;
+  }
+  .token-input {
+    width: 190px;
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 5px;
+    padding: .38rem .6rem;
+    font-size: .8rem;
+  }
+  .token-input:focus { outline: none; border-color: var(--accent); }
+
+  /* Layout */
+  .shell {
+    display: flex;
+    min-height: calc(100vh - 56px);
+  }
+  nav {
+    width: 248px;
+    flex-shrink: 0;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    padding: 1rem .75rem;
+    display: flex;
+    flex-direction: column;
+    gap: .15rem;
+  }
+  .nav-group {
+    font-size: .68rem;
+    font-weight: 700;
+    letter-spacing: .09em;
+    text-transform: uppercase;
+    color: #5b6d8a;
+    padding: .75rem .65rem .3rem;
+  }
+  .nav-group:first-child { padding-top: .15rem; }
+  nav button {
+    display: flex;
+    align-items: center;
+    gap: .6rem;
+    width: 100%;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    text-align: left;
+    padding: .52rem .7rem;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: .84rem;
+    font-weight: 500;
+    transition: background .12s, color .12s, border-color .12s;
+  }
+  nav button svg { flex-shrink: 0; opacity: .78; }
+  nav button:hover { background: var(--card); color: var(--text-bright); }
+  nav button.active {
+    background: var(--accent-soft);
+    border-color: rgba(59,130,246,.32);
+    color: #93c5fd;
+    font-weight: 600;
+  }
+  nav button.active svg { opacity: 1; color: var(--accent); }
+
+  main {
+    flex: 1;
+    padding: 1.5rem 1.75rem;
+    max-width: 1400px;
+    overflow-x: auto;
+  }
+  .page-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    margin-bottom: 1.25rem;
+    padding-bottom: .75rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .page-head h1 {
+    margin: 0;
+    font-size: 1.25rem;
+    font-weight: 600;
+    color: var(--text-bright);
+    letter-spacing: -.01em;
+  }
+  .page-head p {
+    margin: .2rem 0 0;
+    font-size: .82rem;
+    color: var(--muted);
+  }
+
+  /* Cards & Grids */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    gap: .9rem;
+    margin-bottom: 1.15rem;
+  }
+  .kpi-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: .95rem 1.05rem;
+  }
+  .kpi-label {
+    font-size: .72rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    color: var(--muted);
+  }
+  .kpi-val {
+    font-size: 1.65rem;
+    font-weight: 700;
+    color: var(--text-bright);
+    margin-top: .25rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi-sub {
+    font-size: .74rem;
+    color: var(--muted);
+    margin-top: .25rem;
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+    gap: 1rem;
+    margin-bottom: 1rem;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 1.1rem 1.25rem;
+    margin-bottom: 1rem;
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: .92rem;
+    font-weight: 600;
+    color: var(--text-bright);
+    margin: 0 0 .9rem;
+    padding-bottom: .55rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: .85rem;
+  }
+
+  /* Form Controls */
+  label {
+    display: block;
+    font-size: .76rem;
+    font-weight: 600;
+    color: var(--muted);
+    margin: .45rem 0 .25rem;
+    letter-spacing: .02em;
+  }
+  input[type=text], input[type=number], input[type=password], select, textarea {
+    width: 100%;
+    background: var(--input-bg);
+    color: var(--text-bright);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: .46rem .65rem;
+    font-size: .84rem;
+    font-family: inherit;
+    transition: border-color .12s;
+  }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  textarea {
+    font-family: var(--mono);
+    font-size: .8rem;
+    line-height: 1.5;
+    min-height: 240px;
+    resize: vertical;
+  }
+  .toggle-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: .5rem;
+  }
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: .75rem;
+    padding: .55rem .8rem;
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .toggle-info { display: flex; flex-direction: column; }
+  .toggle-title { font-size: .83rem; font-weight: 500; color: var(--text-bright); }
+  .toggle-desc { font-size: .73rem; color: var(--muted); }
+
+  /* Switch Checkbox */
+  input[type=checkbox] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 34px;
+    height: 19px;
+    background: #27354d;
+    border-radius: 999px;
+    position: relative;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background .15s;
+  }
+  input[type=checkbox]::after {
+    content: "";
+    position: absolute;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: #cbd5e1;
+    top: 3px;
+    left: 3px;
+    transition: transform .15s, background .15s;
+  }
+  input[type=checkbox]:checked { background: var(--accent); }
+  input[type=checkbox]:checked::after { transform: translateX(15px); background: #fff; }
+
+  /* Buttons */
+  .actions { display: flex; gap: .55rem; flex-wrap: wrap; align-items: center; }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: .4rem;
+    background: var(--accent);
+    color: #fff;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: .44rem .85rem;
+    font-weight: 600;
+    font-size: .8rem;
+    cursor: pointer;
+    text-decoration: none;
+    transition: background .12s, border-color .12s;
+  }
+  .btn:hover { background: var(--accent-hover); }
+  .btn.ok { background: #059669; }
+  .btn.ok:hover { background: #047857; }
+  .btn.warn { background: #d97706; }
+  .btn.warn:hover { background: #b45309; }
+  .btn.danger { background: #dc2626; }
+  .btn.danger:hover { background: #b91c1c; }
+  .btn.ghost {
+    background: var(--card);
+    border-color: var(--border-strong);
+    color: var(--text);
+  }
+  .btn.ghost:hover { background: var(--card-elevated); color: #fff; }
+  .btn.sm { padding: .28rem .58rem; font-size: .74rem; }
+
+  /* Tables & Visualizations */
+  table { width: 100%; border-collapse: collapse; font-size: .82rem; }
+  th, td {
+    text-align: left;
+    padding: .58rem .7rem;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    color: var(--muted);
+    font-size: .72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: .05em;
+    background: rgba(9, 13, 22, 0.35);
+  }
+  tr:hover td { background: rgba(255,255,255,.018); }
+
+  .bar-stack {
+    height: 10px;
+    border-radius: 5px;
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    overflow: hidden;
+    display: flex;
+    margin: .5rem 0 .75rem;
+  }
+  .bar-seg { height: 100%; transition: width .3s ease; }
+  .hist-row { display: grid; grid-template-columns: 76px 1fr 56px; align-items: center; gap: .6rem; margin: .32rem 0; font-size: .78rem; }
+  .hist-track { height: 7px; background: var(--input-bg); border-radius: 4px; overflow: hidden; }
+  .hist-fill { height: 100%; background: var(--accent); border-radius: 4px; }
+
+  pre {
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    padding: .85rem 1rem;
+    border-radius: 6px;
+    overflow: auto;
+    font-size: .79rem;
+    line-height: 1.5;
+    margin: .5rem 0 0;
+  }
+  .schema-group {
+    border-left: 2px solid var(--border-strong);
+    padding-left: .95rem;
+    margin: .75rem 0;
+  }
+  .schema-group h3 {
+    margin: .2rem 0 .5rem;
+    font-size: .86rem;
+    color: #93c5fd;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+  }
+  .sub-card {
+    background: var(--input-bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: .85rem;
+    margin-bottom: .75rem;
+  }
+  .sub-card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: .5rem;
+    font-weight: 600;
+    color: var(--text-bright);
+  }
+  .hidden { display: none !important; }
+  #toast {
+    position: fixed;
+    bottom: 1.25rem;
+    right: 1.25rem;
+    background: var(--card-elevated);
+    border: 1px solid var(--accent);
+    border-left-width: 4px;
+    color: var(--text-bright);
+    padding: .7rem 1rem;
+    border-radius: 6px;
+    box-shadow: 0 10px 25px rgba(0,0,0,.45);
+    z-index: 60;
+    display: none;
+    max-width: 440px;
+    font-size: .83rem;
+    font-weight: 500;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo-mark">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+    </div>
+    <span class="brand-title">VINNETOU</span>
+    <span class="brand-sub">CONTROL PLANE</span>
+    <div class="status-pills">
+      <span class="pill ok" id="hdr-conn"><span class="dot" id="hdr-dot"></span><span>ONLINE</span></span>
+      <span class="pill accent num" id="hdr-gen">GEN #1</span>
+      <span class="pill mono" id="hdr-bind">127.0.0.1:9090</span>
+    </div>
+  </div>
+  <div class="header-controls">
+    <input type="password" id="auth-token" class="token-input" placeholder="Admin Bearer Token" />
+    <button class="btn ghost" onclick="runCheck()">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
+      Validate Config
+    </button>
+    <button class="btn ok" onclick="saveAndReload()">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 4v6h-6"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+      Commit &amp; Hot-Reload
+    </button>
+    <button class="btn danger" id="btn-shutdown" onclick="shutdownServer()">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+      Shutdown
+    </button>
+  </div>
+</header>
+
+<div class="shell">
+  <nav id="sidebar">
+    <div class="nav-group">Observability</div>
+    <button class="active" data-tab="telemetry" onclick="switchTab('telemetry',this)">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+      Telemetry &amp; Audit
+    </button>
+
+    <div class="nav-group">Core Engine</div>
+    <button data-tab="server" onclick="switchTab('server',this)">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+      Server &amp; Runtime
+    </button>
+    <button data-tab="vhosts" onclick="switchTab('vhosts',this)">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+      Virtual Hosts &amp; Upstreams
+    </button>
+
+    <div class="nav-group">Security &amp; PKI</div>
+    <button data-tab="security" onclick="switchTab('security',this)">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      Security Shield &amp; WAF
+    </button>
+    <button data-tab="tls" onclick="switchTab('tls',this)">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      TLS &amp; PKI Manager
+    </button>
+
+    <div class="nav-group">Extensibility</div>
+    <button data-tab="plugins" onclick="switchTab('plugins',this)">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>
+      Plugins &amp; Licensing
+    </button>
+
+    <div class="nav-group">Configuration</div>
+    <button data-tab="schema" onclick="switchTab('schema',this)">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+      Schema Inspector
+    </button>
+    <button data-tab="toml" onclick="switchTab('toml',this)">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+      TOML Editor &amp; Migrator
+    </button>
+  </nav>
+
+  <main>
+    <!-- TELEMETRY & AUDIT -->
+    <section id="tab-telemetry">
+      <div class="page-head">
+        <div>
+          <h1>Runtime Telemetry &amp; Security Audit</h1>
+          <p>Lock-free atomic request counters, latency distributions, and security mitigation log.</p>
+        </div>
+        <a class="btn ghost sm" href="/metrics" target="_blank">Prometheus /metrics</a>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Total Requests</div>
+          <div class="kpi-val" id="m-req">0</div>
+          <div class="kpi-sub num" id="m-bytes">0 B in / 0 B out</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Active Connections</div>
+          <div class="kpi-val" id="m-conn">0</div>
+          <div class="kpi-sub">Persistent TCP/TLS sockets</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Mean Latency</div>
+          <div class="kpi-val"><span id="m-lat">0.0</span> <span style="font-size:.9rem;color:var(--muted)">us</span></div>
+          <div class="kpi-sub">End-to-end request pipeline</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Security Mitigations</div>
+          <div class="kpi-val" id="m-blk">0</div>
+          <div class="kpi-sub num" id="m-blk-sub">0 WAF / 0 rate / 0 slowloris</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">TLS Handshakes</div>
+          <div class="kpi-val" id="m-tls">0</div>
+          <div class="kpi-sub num" id="m-plg">0 plugin hook calls</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Process Uptime</div>
+          <div class="kpi-val"><span id="m-up">0</span> <span style="font-size:.9rem;color:var(--muted)">s</span></div>
+          <div class="kpi-sub" id="m-ver">Vinnetou Core</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>HTTP Response Status Distribution</span><span class="mono num" id="m-status-tot">0 responses</span></div>
+          <div class="bar-stack" id="status-bar">
+            <div class="bar-seg" style="width:100%;background:#1e293b"></div>
+          </div>
+          <div id="m-breakdown" class="num" style="display:flex;gap:1.25rem;flex-wrap:wrap;font-size:.82rem;"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>Request Latency Histogram</span><span class="mono">microseconds</span></div>
+          <div id="latency-hist" class="num"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Security Shield, WAF &amp; Rate-Limit Event Log</span><span class="pill" id="sec-ev-count">0 events</span></div>
+        <table>
+          <thead><tr><th>Timestamp</th><th>Client IP</th><th>Host</th><th>Path</th><th>Rule</th><th>Category</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody id="sec-events"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- GLOBAL SERVER -->
+    <section id="tab-server" class="hidden">
+      <div class="page-head">
+        <div>
+          <h1>Server &amp; Async Runtime Settings</h1>
+          <p>Configure network listeners, worker concurrency, keep-alive timeouts, and telemetry endpoints.</p>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Listeners &amp; Connection Engine</span></div>
+        <div class="row">
+          <div><label>HTTP Listen Socket</label><input type="text" class="mono" id="srv-listen" onchange="cfgSet('server.listen',this.value)" /></div>
+          <div><label>HTTPS Listen Socket</label><input type="text" class="mono" id="srv-https" onchange="cfgSet('server.https_listen',this.value||null)" /></div>
+          <div><label>Max Concurrent Connections</label><input type="number" id="srv-maxconn" onchange="cfgSet('server.max_connections',Number(this.value))" /></div>
+          <div><label>Worker Threads (0 = Auto CPU)</label><input type="number" id="srv-workers" onchange="cfgSet('server.workers',Number(this.value))" /></div>
+          <div><label>Async I/O Engine</label><select id="srv-io" onchange="cfgSet('server.io_engine',this.value)"><option value="auto">auto</option><option value="tokio">tokio</option><option value="io_uring">io_uring</option></select></div>
+          <div><label>Keep-Alive Timeout (seconds)</label><input type="number" id="srv-ka" onchange="cfgSet('server.keep_alive_timeout_secs',Number(this.value))" /></div>
+        </div>
+        <div class="toggle-grid" style="margin-top:1rem">
+          <div class="toggle-row">
+            <div class="toggle-info"><span class="toggle-title">HTTP/3 &amp; QUIC Endpoint</span><span class="toggle-desc">Bind QUIC UDP listener &amp; advertise Alt-Svc: h3</span></div>
+            <input type="checkbox" id="srv-h3" onchange="cfgSet('server.http3_enabled',this.checked)" />
+          </div>
+          <div class="toggle-row">
+            <div class="toggle-info"><span class="toggle-title">Prometheus Metrics Exporter</span><span class="toggle-desc">Expose /metrics in OpenMetrics 0.0.4 text format</span></div>
+            <input type="checkbox" id="obs-prom" onchange="cfgSet('observability.prometheus.enabled',this.checked)" />
+          </div>
+          <div class="toggle-row">
+            <div class="toggle-info"><span class="toggle-title">OpenTelemetry Trace Export</span><span class="toggle-desc">Emit OTLP span batches to collector endpoint</span></div>
+            <input type="checkbox" id="obs-otel" onchange="cfgSet('observability.opentelemetry.enabled',this.checked)" />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECURITY SHIELD & WAF -->
+    <section id="tab-security" class="hidden">
+      <div class="page-head">
+        <div>
+          <h1>Security Shield, Rate Limiting &amp; WAF</h1>
+          <p>Individually toggleable secure-by-default hardening controls, GCRA throttler, and OWASP WAF engine.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Default Hardening &amp; Header Controls</span></div>
+        <div class="toggle-grid">
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Slowloris Protection</span><span class="toggle-desc">Enforce header read timeout &amp; min throughput</span></div><input type="checkbox" id="sec-slow" onchange="cfgSet('security.slowloris_protection.enabled',this.checked)" /></div>
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Request Size Limits</span><span class="toggle-desc">Cap max URI, header block, and body bytes</span></div><input type="checkbox" id="sec-size" onchange="cfgSet('security.size_limits.enabled',this.checked)" /></div>
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Path Traversal Protection</span><span class="toggle-desc">Block ../, backslash, and encoded escapes</span></div><input type="checkbox" id="sec-trav" onchange="cfgSet('security.path_traversal_protection.enabled',this.checked)" /></div>
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Dotfile Protection</span><span class="toggle-desc">Deny .git, .env, .htaccess, .vinnetou.toml</span></div><input type="checkbox" id="sec-dot" onchange="cfgSet('security.dotfile_protection.enabled',this.checked)" /></div>
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Default Security Headers</span><span class="toggle-desc">Master toggle for automated response headers</span></div><input type="checkbox" id="sec-hdrs" onchange="cfgSet('security.default_security_headers.enabled',this.checked)" /></div>
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">X-Content-Type-Options: nosniff</span><span class="toggle-desc">Prevent MIME type sniffing in browsers</span></div><input type="checkbox" id="sec-xcto" onchange="cfgSet('security.default_security_headers.x_content_type_options',this.checked)" /></div>
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Strict-Transport-Security (HSTS)</span><span class="toggle-desc">Inject HSTS header on HTTPS responses</span></div><input type="checkbox" id="sec-hsts" onchange="cfgSet('security.default_security_headers.strict_transport_security',this.checked)" /></div>
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Server Banner Masking</span><span class="toggle-desc">Suppress detailed version strings in Server header</span></div><input type="checkbox" id="sec-mask" onchange="cfgSet('security.default_security_headers.server_banner_masking',this.checked)" /></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Adaptive GCRA Rate Limiter</span></div>
+        <div class="toggle-row" style="margin-bottom:.85rem">
+          <div class="toggle-info"><span class="toggle-title">Enable GCRA Rate Limiting &amp; Per-IP Connection Cap</span><span class="toggle-desc">Lock-free Generic Cell Rate Algorithm with burst allowance</span></div>
+          <input type="checkbox" id="rl-en" onchange="cfgSet('security.rate_limiting.enabled',this.checked)" />
+        </div>
+        <div class="row">
+          <div><label>Requests / Second</label><input type="number" id="rl-rps" onchange="cfgSet('security.rate_limiting.requests_per_second',Number(this.value))" /></div>
+          <div><label>Burst Capacity</label><input type="number" id="rl-burst" onchange="cfgSet('security.rate_limiting.burst',Number(this.value))" /></div>
+          <div><label>Max Concurrent / IP</label><input type="number" id="rl-conn" onchange="cfgSet('security.rate_limiting.max_concurrent_per_ip',Number(this.value))" /></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Aho-Corasick + Regex Web Application Firewall (WAF)</span></div>
+        <div class="row" style="margin-bottom:.85rem">
+          <div><label>WAF Operating Mode</label>
+            <select id="waf-mode" onchange="cfgSet('security.waf.mode',this.value)">
+              <option value="off">off (Disabled)</option>
+              <option value="detect">detect (Audit Log Only)</option>
+              <option value="standard">standard (Fast Pre-Filter + Block)</option>
+              <option value="strict">strict (Deep Inspection + Block)</option>
+            </select>
+          </div>
+        </div>
+        <div class="toggle-grid">
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">SQL Injection (sqli)</span><span class="toggle-desc">UNION SELECT, boolean tautologies, time-blind probes</span></div><input type="checkbox" id="waf-sqli" onchange="cfgSet('security.waf.sqli',this.checked)" /></div>
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Cross-Site Scripting (xss)</span><span class="toggle-desc">Script tags, inline event handlers, javascript: URIs</span></div><input type="checkbox" id="waf-xss" onchange="cfgSet('security.waf.xss',this.checked)" /></div>
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Command Injection / JNDI (rce)</span><span class="toggle-desc">Log4Shell JNDI lookups, shell chaining, subshells</span></div><input type="checkbox" id="waf-rce" onchange="cfgSet('security.waf.rce',this.checked)" /></div>
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Path &amp; Stream Injection</span><span class="toggle-desc">Sensitive OS paths (/etc/passwd) &amp; PHP wrappers</span></div><input type="checkbox" id="waf-path" onchange="cfgSet('security.waf.path_injection',this.checked)" /></div>
+          <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Automated Scanners / Bad Bots</span><span class="toggle-desc">sqlmap, nikto, nuclei, masscan user agents</span></div><input type="checkbox" id="waf-bots" onchange="cfgSet('security.waf.bad_bots',this.checked)" /></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TLS & PKI MANAGER -->
+    <section id="tab-tls" class="hidden">
+      <div class="page-head">
+        <div>
+          <h1>Universal TLS &amp; PKI Manager</h1>
+          <p>Zero-warning local Root CA PKI, automated ACME provisioning, custom PEM/mTLS, and SNI status.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Global TLS Configuration</span></div>
+        <div class="row">
+          <div><label>TLS Provisioning Mode</label>
+            <select id="tls-mode" onchange="cfgSet('tls.mode',this.value)">
+              <option value="local">local (Internal Root CA with On-the-Fly SAN Signing)</option>
+              <option value="auto">auto (Public ACME — Let's Encrypt / ZeroSSL)</option>
+              <option value="custom">custom (Bring Your Own PEM / mTLS)</option>
+              <option value="off">off (Plain HTTP Only)</option>
+            </select>
+          </div>
+          <div><label>ACME Directory URL</label><input type="text" class="mono" id="tls-acme-url" onchange="cfgSet('tls.acme.directory_url',this.value)" /></div>
+          <div><label>ACME Contact Email</label><input type="text" id="tls-acme-email" onchange="cfgSet('tls.acme.email',this.value||null)" /></div>
+          <div><label>ACME Challenge Type</label>
+            <select id="tls-acme-chal" onchange="cfgSet('tls.acme.challenge',this.value)"><option value="http01">http01</option><option value="tls_alpn01">tls_alpn01</option><option value="dns01">dns01</option></select>
+          </div>
+          <div><label>Custom Certificate PEM Path</label><input type="text" class="mono" id="tls-cert" onchange="cfgSet('tls.custom.cert_file',this.value||null)" /></div>
+          <div><label>Custom Private Key PEM Path</label><input type="text" class="mono" id="tls-key" onchange="cfgSet('tls.custom.key_file',this.value||null)" /></div>
+        </div>
+        <div class="toggle-row" style="margin-top:.85rem">
+          <div class="toggle-info"><span class="toggle-title">Automatic HTTP to HTTPS Redirect</span><span class="toggle-desc">Respond with 301 Permanent Redirect on plain HTTP listeners</span></div>
+          <input type="checkbox" id="tls-redir" onchange="cfgSet('tls.http_to_https_redirect',this.checked)" />
+        </div>
+        <div class="actions" style="margin-top:1rem">
+          <a class="btn ghost" href="/api/v1/tls/ca.pem" download="vinnetou-root-ca.pem">Download Local Root CA (.pem)</a>
+          <button class="btn ok" onclick="trustLocalCa()">Install Local Root CA in OS Trust Store</button>
+        </div>
+        <pre id="tls-trust-out" class="hidden"></pre>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Active Certificate Inventory &amp; Expiration Status</span></div>
+        <table>
+          <thead><tr><th>Virtual Host</th><th>Mode</th><th>Domains / SANs</th><th>Issuer</th><th>Days Remaining</th><th>Status</th></tr></thead>
+          <tbody id="tls-table"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- VHOSTS & UPSTREAMS -->
+    <section id="tab-vhosts" class="hidden">
+      <div class="page-head">
+        <div>
+          <h1>Virtual Hosts &amp; Upstream Pools</h1>
+          <p>Manage SNI domains, document roots, Radix routes, load-balancing strategies, and FastCGI pools.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Virtual Hosts</span>
+          <button class="btn sm" onclick="addDefaultVhost()">+ Add Virtual Host</button>
+        </div>
+        <div id="vhosts-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Upstream Pools &amp; Load Balancers</span>
+          <button class="btn sm" onclick="addDefaultUpstream()">+ Add Upstream Pool</button>
+        </div>
+        <div id="upstreams-list"></div>
+      </div>
+    </section>
+
+    <!-- PLUGINS & LICENSING -->
+    <section id="tab-plugins" class="hidden">
+      <div class="page-head">
+        <div>
+          <h1>Plugin Runtime &amp; Commercial Licensing</h1>
+          <p>Zero-downtime .vpkg WebAssembly / Lua plugin deployment and offline Ed25519 entitlement verification.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Hot-Install Plugin Package (.vpkg)</span></div>
+        <div class="actions">
+          <input type="file" id="vpkg-file" accept=".vpkg" style="max-width:340px" />
+          <button class="btn" onclick="uploadVpkg()">Upload &amp; Activate .vpkg</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Installed Plugins (ArcSwap Registry)</span></div>
+        <table>
+          <thead><tr><th>Plugin ID</th><th>Version</th><th>Runtime</th><th>Tier</th><th>Hook Stages</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody id="plugins-table"></tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Offline Ed25519 Pro License ([license])</span></div>
+        <div class="row">
+          <div><label>License Key (VINNETOU-PRO-...)</label><input type="text" class="mono" id="lic-key" onchange="cfgSet('license.key',this.value||null)" /></div>
+          <div><label>Ed25519 Public Key (Base64)</label><input type="text" class="mono" id="lic-pub" onchange="cfgSet('license.public_key_b64',this.value||null)" /></div>
+        </div>
+        <div class="actions" style="margin-top:.75rem"><button class="btn ok" onclick="verifyLicense()">Verify Offline License Key</button></div>
+        <pre id="lic-status">Community Open-Core (Apache-2.0) active. No commercial Pro license loaded.</pre>
+      </div>
+    </section>
+
+    <!-- SCHEMA EXPLORER -->
+    <section id="tab-schema" class="hidden">
+      <div class="page-head">
+        <div>
+          <h1>100% Schema-Driven Configuration Inspector</h1>
+          <p>Dynamically generated from schemars JSON Schema — every core option and plugin schema is editable with zero omissions.</p>
+        </div>
+      </div>
+      <div class="card">
+        <div id="schema-root"></div>
+      </div>
+    </section>
+
+    <!-- RAW TOML & APACHE MIGRATOR -->
+    <section id="tab-toml" class="hidden">
+      <div class="page-head">
+        <div>
+          <h1>Raw Configuration Editor &amp; Apache2 Migrator</h1>
+          <p>Inspect live diffs, validate configuration with compiler-style diagnostics, or transpile Apache2 virtual hosts.</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>vinnetou.toml Source</span>
+          <div class="actions">
+            <button class="btn ghost sm" onclick="runCheck()">Run Diagnostics</button>
+            <button class="btn sm" onclick="applyRawToml()">Apply TOML &amp; Reload</button>
+          </div>
+        </div>
+        <textarea id="raw-toml" oninput="renderDiff()"></textarea>
+        <label style="margin-top:.85rem">Diagnostics &amp; Unsaved Diff Preview</label>
+        <pre id="toml-diff">No unsaved changes.</pre>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Apache2 / .htaccess Migration Transpiler</span></div>
+        <textarea id="apache-src" placeholder="Paste Apache2 httpd.conf, VirtualHost block, or .htaccess rules here..."></textarea>
+        <div class="actions" style="margin-top:.75rem">
+          <button class="btn warn" onclick="migrateApache()">Transpile Apache2 Config to vinnetou.toml</button>
+        </div>
+        <pre id="apache-out" class="hidden"></pre>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="toast"></div>
+
+<script>
+let state = { config: {}, schema: {}, savedToml: "", status: {} };
+
+function headers() {
+  const h = { "Content-Type": "application/json" };
+  const tok = document.getElementById("auth-token").value.trim();
+  if (tok) h["X-Vinnetou-Token"] = tok;
+  return h;
+}
+
+function toast(msg, isErr = false) {
+  const el = document.getElementById("toast");
+  el.style.display = "block";
+  el.style.borderColor = isErr ? "var(--err)" : "var(--accent)";
+  el.textContent = msg;
+  setTimeout(() => { el.style.display = "none"; }, 4200);
+}
+
+function switchTab(id, btn) {
+  document.querySelectorAll("main section").forEach(s => s.classList.add("hidden"));
+  document.getElementById("tab-" + id).classList.remove("hidden");
+  document.querySelectorAll("#sidebar button").forEach(b => b.classList.remove("active"));
+  btn.classList.add("active");
+}
+
+function cfgGet(path) {
+  return path.split('.').reduce((acc, k) => acc && acc[k] !== undefined ? acc[k] : undefined, state.config);
+}
+function cfgSet(path, val) {
+  const parts = path.split('.');
+  let cur = state.config;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (!cur[parts[i]] || typeof cur[parts[i]] !== 'object') cur[parts[i]] = {};
+    cur = cur[parts[i]];
+  }
+  cur[parts[parts.length - 1]] = val;
+}
+
+function formatBytes(n) {
+  if (!n) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  let v = n;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toFixed(i === 0 ? 0 : 1) + " " + units[i];
+}
+
+async function loadAll() {
+  try {
+    const [stR, cfgR, schR, tlsR, plgR] = await Promise.all([
+      fetch("/api/v1/status", { headers: headers() }),
+      fetch("/api/v1/config", { headers: headers() }),
+      fetch("/api/v1/schema", { headers: headers() }),
+      fetch("/api/v1/tls/status", { headers: headers() }),
+      fetch("/api/v1/plugins", { headers: headers() })
+    ]);
+    if (stR.status === 401) {
+      document.getElementById("hdr-dot").classList.add("offline");
+      toast("Enter valid Admin Bearer Token in top header", true);
+      return;
+    }
+    document.getElementById("hdr-dot").classList.remove("offline");
+    state.status = await stR.json();
+    const cfgPayload = await cfgR.json();
+    state.config = cfgPayload.config;
+    state.savedToml = cfgPayload.toml;
+    state.schema = await schR.json();
+    const tls = await tlsR.json();
+    const plg = await plgR.json();
+
+    renderTelemetry(state.status);
+    bindQuickForms();
+    renderTlsTable(tls);
+    renderVhostsAndUpstreams();
+    renderPlugins(plg);
+    renderSchemaExplorer();
+    document.getElementById("raw-toml").value = state.savedToml;
+  } catch (e) {
+    document.getElementById("hdr-dot").classList.add("offline");
+    toast("Control Plane API error: " + e, true);
+  }
+}
+
+function renderTelemetry(st) {
+  const t = st.telemetry || {};
+  document.getElementById("hdr-gen").textContent = "GEN #" + (st.generation?.generation_id || 1);
+  document.getElementById("m-req").textContent = (t.total_requests ?? 0).toLocaleString();
+  document.getElementById("m-bytes").textContent = formatBytes(t.bytes_received || 0) + " in / " + formatBytes(t.bytes_sent || 0) + " out";
+  document.getElementById("m-conn").textContent = t.active_connections ?? 0;
+  document.getElementById("m-lat").textContent = (t.avg_latency_us ?? 0).toFixed(1);
+  const waf = t.waf_blocks || 0, rl = t.rate_limit_drops || 0, slow = t.slowloris_drops || 0;
+  document.getElementById("m-blk").textContent = waf + rl + slow;
+  document.getElementById("m-blk-sub").textContent = `${waf} WAF / ${rl} rate / ${slow} slowloris`;
+  document.getElementById("m-tls").textContent = t.tls_handshakes ?? 0;
+  document.getElementById("m-plg").textContent = `${t.plugin_invocations || 0} plugin hook calls`;
+  document.getElementById("m-up").textContent = t.uptime_secs ?? 0;
+  document.getElementById("m-ver").textContent = "Vinnetou v" + (st.version || "0.1.0");
+
+  // Status distribution bar
+  const s2 = t.status_2xx || 0, s3 = t.status_3xx || 0, s4 = t.status_4xx || 0, s5 = t.status_5xx || 0;
+  const sTot = s2 + s3 + s4 + s5;
+  document.getElementById("m-status-tot").textContent = `${sTot} responses`;
+  const bar = document.getElementById("status-bar");
+  if (sTot > 0) {
+    bar.innerHTML = [
+      { v: s2, c: "#10b981" },
+      { v: s3, c: "#3b82f6" },
+      { v: s4, c: "#f59e0b" },
+      { v: s5, c: "#ef4444" }
+    ].map(x => `<div class="bar-seg" style="width:${(x.v/sTot*100).toFixed(2)}%;background:${x.c}"></div>`).join("");
+  } else {
+    bar.innerHTML = `<div class="bar-seg" style="width:100%;background:#1e293b"></div>`;
+  }
+  document.getElementById("m-breakdown").innerHTML = `
+    <span style="color:#34d399">2xx: <b>${s2}</b></span>
+    <span style="color:#60a5fa">3xx: <b>${s3}</b></span>
+    <span style="color:#fbbf24">4xx: <b>${s4}</b></span>
+    <span style="color:#f87171">5xx: <b>${s5}</b></span>
+  `;
+
+  // Latency histogram bars
+  const b = t.latency_buckets || {};
+  const buckets = [
+    ["<= 100 us", b.le_100us || 0],
+    ["<= 500 us", b.le_500us || 0],
+    ["<= 1 ms", b.le_1ms || 0],
+    ["<= 5 ms", b.le_5ms || 0],
+    ["<= 25 ms", b.le_25ms || 0],
+    ["> 25 ms", b.gt_25ms || 0]
+  ];
+  const maxB = Math.max(1, ...buckets.map(x => x[1]));
+  document.getElementById("latency-hist").innerHTML = buckets.map(([lbl, val]) => `
+    <div class="hist-row">
+      <span class="mono" style="color:var(--muted)">${lbl}</span>
+      <div class="hist-track"><div class="hist-fill" style="width:${(val / maxB * 100).toFixed(1)}%"></div></div>
+      <span class="mono" style="text-align:right">${val}</span>
+    </div>
+  `).join("");
+
+  const events = t.recent_security_events || [];
+  document.getElementById("sec-ev-count").textContent = `${events.length} events`;
+  document.getElementById("sec-events").innerHTML = events.slice(-25).reverse().map(ev =>
+    `<tr><td class="mono">${ev.timestamp}</td><td class="mono">${ev.client_ip}</td><td>${ev.host}</td><td class="mono">${ev.path}</td><td class="mono">${ev.rule}</td><td>${ev.category}</td><td><span class="pill err">${ev.status}</span></td><td>${ev.action}</td></tr>`
+  ).join("") || "<tr><td colspan='8' style='color:var(--muted)'>No security mitigations recorded.</td></tr>";
+}
+
+function bindQuickForms() {
+  const c = state.config;
+  document.getElementById("hdr-bind").textContent = c.admin_ui?.bind_addr || "127.0.0.1:9090";
+  document.getElementById("srv-listen").value = c.server?.listen || "";
+  document.getElementById("srv-https").value = c.server?.https_listen || "";
+  document.getElementById("srv-maxconn").value = c.server?.max_connections || 100000;
+  document.getElementById("srv-workers").value = c.server?.workers || 0;
+  document.getElementById("srv-io").value = c.server?.io_engine || "auto";
+  document.getElementById("srv-ka").value = c.server?.keep_alive_timeout_secs || 65;
+  document.getElementById("srv-h3").checked = !!c.server?.http3_enabled;
+  document.getElementById("obs-prom").checked = !!c.observability?.prometheus?.enabled;
+  document.getElementById("obs-otel").checked = !!c.observability?.opentelemetry?.enabled;
+
+  const s = c.security || {};
+  document.getElementById("sec-slow").checked = !!s.slowloris_protection?.enabled;
+  document.getElementById("sec-size").checked = !!s.size_limits?.enabled;
+  document.getElementById("sec-trav").checked = !!s.path_traversal_protection?.enabled;
+  document.getElementById("sec-dot").checked = !!s.dotfile_protection?.enabled;
+  document.getElementById("sec-hdrs").checked = !!s.default_security_headers?.enabled;
+  document.getElementById("sec-xcto").checked = !!s.default_security_headers?.x_content_type_options;
+  document.getElementById("sec-hsts").checked = !!s.default_security_headers?.strict_transport_security;
+  document.getElementById("sec-mask").checked = !!s.default_security_headers?.server_banner_masking;
+  document.getElementById("rl-en").checked = !!s.rate_limiting?.enabled;
+  document.getElementById("rl-rps").value = s.rate_limiting?.requests_per_second || 100;
+  document.getElementById("rl-burst").value = s.rate_limiting?.burst || 200;
+  document.getElementById("rl-conn").value = s.rate_limiting?.max_concurrent_per_ip || 128;
+  document.getElementById("waf-mode").value = s.waf?.mode || "standard";
+  document.getElementById("waf-sqli").checked = !!s.waf?.sqli;
+  document.getElementById("waf-xss").checked = !!s.waf?.xss;
+  document.getElementById("waf-rce").checked = !!s.waf?.rce;
+  document.getElementById("waf-path").checked = !!s.waf?.path_injection;
+  document.getElementById("waf-bots").checked = !!s.waf?.bad_bots;
+
+  const tls = c.tls || {};
+  document.getElementById("tls-mode").value = tls.mode || "local";
+  document.getElementById("tls-acme-url").value = tls.acme?.directory_url || "";
+  document.getElementById("tls-acme-email").value = tls.acme?.email || "";
+  document.getElementById("tls-acme-chal").value = tls.acme?.challenge || "http01";
+  document.getElementById("tls-cert").value = tls.custom?.cert_file || "";
+  document.getElementById("tls-key").value = tls.custom?.key_file || "";
+  document.getElementById("tls-redir").checked = !!tls.http_to_https_redirect;
+
+  document.getElementById("lic-key").value = c.license?.key || "";
+  document.getElementById("lic-pub").value = c.license?.public_key_b64 || "";
+}
+
+function renderTlsTable(items) {
+  document.getElementById("tls-table").innerHTML = (items || []).map(x => `
+    <tr>
+      <td><b>${x.vhost_id}</b></td>
+      <td><span class="pill accent">${x.mode}</span></td>
+      <td class="mono">${(x.domains || []).join(", ")}</td>
+      <td>${x.issuer}</td>
+      <td class="num">${x.days_remaining ?? "-"}</td>
+      <td><span class="pill ${x.trusted ? 'ok' : 'warn'}">${x.status_note}</span></td>
+    </tr>
+  `).join("") || "<tr><td colspan='6' style='color:var(--muted)'>No certificates registered.</td></tr>";
+}
+
+function renderVhostsAndUpstreams() {
+  const vhEl = document.getElementById("vhosts-list");
+  vhEl.innerHTML = (state.config.vhosts || []).map((vh, i) => `
+    <div class="sub-card">
+      <div class="sub-card-head">
+        <span>VHost: <span class="mono">${vh.id}</span></span>
+        <button class="btn danger sm" onclick="removeVhost(${i})">Remove</button>
+      </div>
+      <div class="row">
+        <div><label>ID</label><input type="text" class="mono" value="${vh.id}" onchange="state.config.vhosts[${i}].id=this.value" /></div>
+        <div><label>Domains (comma-separated)</label><input type="text" class="mono" value="${(vh.domains||[]).join(', ')}" onchange="state.config.vhosts[${i}].domains=this.value.split(',').map(s=>s.trim()).filter(Boolean)" /></div>
+        <div><label>Document Root</label><input type="text" class="mono" value="${vh.root_dir||''}" onchange="state.config.vhosts[${i}].root_dir=this.value||null" /></div>
+        <div><label>Routing Summary</label><input type="text" readonly value="${(vh.routes||[]).length} route(s), ${(vh.rewrites||[]).length} rewrite(s)" /></div>
+      </div>
+    </div>
+  `).join("") || "<p style='color:var(--muted)'>No virtual hosts configured.</p>";
+
+  const upEl = document.getElementById("upstreams-list");
+  upEl.innerHTML = (state.config.upstreams || []).map((u, i) => `
+    <div class="sub-card">
+      <div class="sub-card-head">
+        <span>Pool: <span class="mono">${u.name}</span></span>
+        <button class="btn danger sm" onclick="removeUpstream(${i})">Remove</button>
+      </div>
+      <div class="row">
+        <div><label>Pool Name</label><input type="text" class="mono" value="${u.name}" onchange="state.config.upstreams[${i}].name=this.value" /></div>
+        <div><label>Protocol</label><input type="text" class="mono" value="${u.protocol}" onchange="state.config.upstreams[${i}].protocol=this.value" /></div>
+        <div><label>Load-Balance Strategy</label><input type="text" class="mono" value="${u.strategy}" onchange="state.config.upstreams[${i}].strategy=this.value" /></div>
+        <div><label>Backend Servers (comma-separated)</label><input type="text" class="mono" value="${(u.servers||[]).map(s=>s.address).join(', ')}" onchange="state.config.upstreams[${i}].servers=this.value.split(',').map(a=>({address:a.trim(),weight:1,enabled:true})).filter(x=>x.address)" /></div>
+      </div>
+    </div>
+  `).join("") || "<p style='color:var(--muted)'>No upstream pools configured.</p>";
+}
+
+function addDefaultVhost() {
+  state.config.vhosts = state.config.vhosts || [];
+  state.config.vhosts.push({
+    id: "site_" + (state.config.vhosts.length + 1),
+    domains: ["site.local"],
+    root_dir: "./public",
+    index_files: ["index.html"],
+    autoindex: { enabled: false, format: "html", show_hidden: false },
+    compression: { enabled: true, brotli: true, zstd: true, gzip: true, deflate: true, precompressed_files: true, min_size_bytes: 512, level: 5 },
+    allow_directory_overrides: true,
+    routes: [], rewrites: [], headers: [], error_pages: {}
+  });
+  renderVhostsAndUpstreams();
+}
+function removeVhost(idx) {
+  state.config.vhosts.splice(idx, 1);
+  renderVhostsAndUpstreams();
+}
+
+function addDefaultUpstream() {
+  state.config.upstreams = state.config.upstreams || [];
+  state.config.upstreams.push({
+    name: "backend_" + (state.config.upstreams.length + 1),
+    protocol: "http1",
+    strategy: "round_robin",
+    servers: [{ address: "127.0.0.1:3000", weight: 1, enabled: true }],
+    retries: 1, connect_timeout_ms: 2000, request_timeout_ms: 30000
+  });
+  renderVhostsAndUpstreams();
+}
+function removeUpstream(idx) {
+  state.config.upstreams.splice(idx, 1);
+  renderVhostsAndUpstreams();
+}
+
+function renderPlugins(items) {
+  document.getElementById("plugins-table").innerHTML = (items || []).map(p => `
+    <tr>
+      <td><b class="mono">${p.id}</b><br><span style="color:var(--muted);font-size:.76rem">${p.description}</span></td>
+      <td class="mono">${p.version}</td>
+      <td class="mono">${p.runtime}</td>
+      <td><span class="pill ${p.license_tier === 'commercial_pro' ? 'pro' : ''}">${p.license_tier}</span></td>
+      <td class="mono">${(p.hooks || []).join(", ")}</td>
+      <td><span class="pill ${p.enabled ? 'ok' : 'warn'}">${p.enabled ? 'ENABLED' : 'DISABLED'}</span></td>
+      <td class="actions">
+        <button class="btn ghost sm" onclick="togglePlugin('${p.id}', ${!p.enabled})">${p.enabled ? 'Disable' : 'Enable'}</button>
+        <button class="btn danger sm" onclick="removePlugin('${p.id}')">Remove</button>
+      </td>
+    </tr>
+  `).join("") || "<tr><td colspan='7' style='color:var(--muted)'>No plugins installed.</td></tr>";
+}
+
+async function togglePlugin(id, enabled) {
+  await fetch("/api/v1/plugins/toggle", { method: "POST", headers: headers(), body: JSON.stringify({ id, enabled }) });
+  toast(`Plugin ${id} ${enabled ? 'enabled' : 'disabled'}`);
+  loadAll();
+}
+
+async function removePlugin(id) {
+  await fetch("/api/v1/plugins?id=" + encodeURIComponent(id), { method: "DELETE", headers: headers() });
+  toast(`Plugin ${id} removed`);
+  loadAll();
+}
+
+async function uploadVpkg() {
+  const f = document.getElementById("vpkg-file").files[0];
+  if (!f) { toast("Select a .vpkg file first", true); return; }
+  const buf = await f.arrayBuffer();
+  const b64 = btoa(String.fromCharCode(...new Uint8Array(buf)));
+  const r = await fetch("/api/v1/plugins/install", { method: "POST", headers: headers(), body: JSON.stringify({ filename: f.name, vpkg_b64: b64 }) });
+  const data = await r.json();
+  if (!r.ok) { toast(data.error || "Install failed", true); return; }
+  toast("Installed plugin: " + data.id);
+  loadAll();
+}
+
+async function verifyLicense() {
+  const r = await fetch("/api/v1/license", {
+    method: "POST",
+    headers: headers(),
+    body: JSON.stringify({ key: cfgGet("license.key"), public_key_b64: cfgGet("license.public_key_b64") })
+  });
+  const data = await r.json();
+  document.getElementById("lic-status").textContent = JSON.stringify(data, null, 2);
+  toast(r.ok ? "Offline Ed25519 license verified" : (data.error || "Invalid license"), !r.ok);
+}
+
+async function trustLocalCa() {
+  const r = await fetch("/api/v1/tls/trust", { method: "POST", headers: headers() });
+  const data = await r.json();
+  const pre = document.getElementById("tls-trust-out");
+  pre.classList.remove("hidden");
+  pre.textContent = JSON.stringify(data, null, 2);
+  toast(data.message || "Trust operation finished", !data.executed);
+}
+
+async function saveAndReload() {
+  const r = await fetch("/api/v1/config", { method: "PUT", headers: headers(), body: JSON.stringify({ config: state.config }) });
+  const data = await r.json();
+  if (!r.ok) { toast(data.error || "Save failed", true); return; }
+  toast(`Committed and hot-reloaded Generation #${data.generation.generation_id}`);
+  loadAll();
+}
+
+async function shutdownServer() {
+  if (!confirm("Shut down the Vinnetou server?")) return;
+  const btn = document.getElementById("btn-shutdown");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("/api/v1/shutdown", { method: "POST", headers: headers() });
+    let data = {};
+    try { data = await r.json(); } catch {}
+    if (!r.ok) {
+      if (btn) btn.disabled = false;
+      toast(data.error || "Shutdown failed", true);
+      return;
+    }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    const pill = document.getElementById("hdr-conn");
+    pill.classList.remove("ok");
+    pill.classList.add("err");
+    pill.innerHTML = `<span class="dot offline" id="hdr-dot"></span><span>OFFLINE</span>`;
+    toast("Graceful shutdown initiated; server is stopping.");
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    toast("Shutdown request failed: " + e, true);
+  }
+}
+
+async function runCheck() {
+  const r = await fetch("/api/v1/config/check", { method: "POST", headers: headers(), body: JSON.stringify({ config: state.config }) });
+  const data = await r.json();
+  document.getElementById("toml-diff").textContent = data.pretty || JSON.stringify(data, null, 2);
+  toast(data.valid ? "Configuration valid (0 errors)" : `Validation reported ${data.error_count} error(s)`, !data.valid);
+}
+
+async function applyRawToml() {
+  const raw = document.getElementById("raw-toml").value;
+  const r = await fetch("/api/v1/config", { method: "PUT", headers: headers(), body: JSON.stringify({ raw_toml: raw }) });
+  const data = await r.json();
+  if (!r.ok) { toast(data.error || "TOML error", true); return; }
+  toast(`Applied TOML and hot-reloaded Generation #${data.generation.generation_id}`);
+  loadAll();
+}
+
+function renderDiff() {
+  const a = state.savedToml.split("\n"), b = document.getElementById("raw-toml").value.split("\n");
+  let out = [];
+  const max = Math.max(a.length, b.length);
+  for (let i = 0; i < max; i++) {
+    if (a[i] !== b[i]) {
+      if (a[i] !== undefined) out.push("- " + a[i]);
+      if (b[i] !== undefined) out.push("+ " + b[i]);
+    }
+  }
+  document.getElementById("toml-diff").textContent = out.length ? out.join("\n") : "No unsaved changes.";
+}
+
+async function migrateApache() {
+  const src = document.getElementById("apache-src").value;
+  const r = await fetch("/api/v1/config/migrate-apache", { method: "POST", headers: headers(), body: JSON.stringify({ apache_config: src }) });
+  const data = await r.json();
+  const out = document.getElementById("apache-out");
+  out.classList.remove("hidden");
+  out.textContent = (data.toml_output || "") + "\n\nWarnings:\n" + JSON.stringify(data.warnings || [], null, 2);
+}
+
+function resolveRef(refStr) {
+  const name = refStr.replace("#/definitions/", "");
+  return (state.schema.definitions || {})[name] || {};
+}
+
+function renderSchemaExplorer() {
+  const root = document.getElementById("schema-root");
+  root.innerHTML = "";
+  const props = state.schema.properties || {};
+  for (const [key, prop] of Object.entries(props)) {
+    root.appendChild(renderSchemaNode(key, prop, key));
+  }
+  if (state.schema["x-vinnetou-plugins"]) {
+    const pDiv = document.createElement("div");
+    pDiv.innerHTML = "<h3>Installed Plugin Schemas (x-vinnetou-plugins)</h3><pre>" + JSON.stringify(state.schema["x-vinnetou-plugins"], null, 2) + "</pre>";
+    root.appendChild(pDiv);
+  }
+}
+
+function renderSchemaNode(label, node, path) {
+  let resolved = node.$ref ? resolveRef(node.$ref) : (node.allOf && node.allOf[0]?.$ref ? resolveRef(node.allOf[0].$ref) : node);
+  const wrap = document.createElement("div");
+  if (resolved.properties) {
+    wrap.className = "schema-group";
+    wrap.innerHTML = `<h3>${label}</h3>`;
+    for (const [k, v] of Object.entries(resolved.properties)) {
+      wrap.appendChild(renderSchemaNode(k, v, path + "." + k));
+    }
+    return wrap;
+  }
+  const val = cfgGet(path);
+  const row = document.createElement("div");
+  row.style.marginBottom = ".4rem";
+  if (resolved.type === "boolean") {
+    row.className = "toggle-row";
+    row.innerHTML = `<span class="mono" style="font-size:.8rem">${path}</span>`;
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.checked = !!val;
+    cb.onchange = () => cfgSet(path, cb.checked);
+    row.appendChild(cb);
+  } else {
+    row.innerHTML = `<label class="mono">${path}</label>`;
+    const inp = document.createElement("input");
+    inp.className = "mono";
+    inp.type = (resolved.type === "integer" || resolved.type === "number") ? "number" : "text";
+    inp.value = typeof val === "object" && val !== null ? JSON.stringify(val) : (val ?? "");
+    inp.onchange = () => {
+      let parsed = inp.value;
+      if (inp.type === "number") parsed = Number(inp.value);
+      else if (resolved.type === "array" || resolved.type === "object") { try { parsed = JSON.parse(inp.value); } catch {} }
+      cfgSet(path, parsed === "" ? null : parsed);
+    };
+    row.appendChild(inp);
+  }
+  return row;
+}
+
+loadAll();
+let pollTimer = setInterval(() => {
+  fetch("/api/v1/status", { headers: headers() })
+    .then(r => r.ok ? r.json() : null)
+    .then(s => { if (s) renderTelemetry(s); });
+}, 3000);
+</script>
+</body>
+</html>

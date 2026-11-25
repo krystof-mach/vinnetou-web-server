@@ -1,0 +1,10 @@
+id = "hello-wasm"
+name = "Hello World Wasm Plugin"
+version = "0.1.0"
+author = "Vinnetou Community"
+description = "Starter WebAssembly plugin demonstrating Vinnetou ABI hook interception"
+license_tier = "community_free"
+abi_version = 1
+runtime = "wasm"
+entry_file = "target/wasm32-unknown-unknown/release/hello_wasm.wasm"
+hooks = ["on_request_headers"]

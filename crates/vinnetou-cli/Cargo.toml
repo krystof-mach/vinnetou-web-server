@@ -1,0 +1,28 @@
+[package]
+name = "vinnetou-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Vinnetou web server CLI binary"
+
+[[bin]]
+name = "vinnetou"
+path = "src/main.rs"
+
+[dependencies]
+vinnetou-sdk = { workspace = true }
+vinnetou-core = { workspace = true }
+vinnetou-config = { workspace = true }
+vinnetou-tls = { workspace = true }
+vinnetou-http = { workspace = true }
+vinnetou-plugins = { workspace = true }
+vinnetou-ui = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+parking_lot = { workspace = true }
+anyhow = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

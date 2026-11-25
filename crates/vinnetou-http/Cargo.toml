@@ -1,0 +1,46 @@
+[package]
+name = "vinnetou-http"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "High-speed Radix router, static file server, compression, directory override cache, and HTTP/1.1+HTTP/2+HTTP/3 engine"
+
+[dependencies]
+vinnetou-core = { workspace = true }
+vinnetou-config = { workspace = true }
+vinnetou-sdk = { workspace = true }
+vinnetou-tls = { workspace = true }
+vinnetou-security = { workspace = true }
+vinnetou-proxy = { workspace = true }
+vinnetou-plugins = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+arc-swap = { workspace = true }
+parking_lot = { workspace = true }
+matchit = { workspace = true }
+regex = { workspace = true }
+notify = { workspace = true }
+flate2 = { workspace = true }
+brotli = { workspace = true }
+ruzstd = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+chrono = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.14"
+criterion = { version = "0.5", default-features = false }
+
+[[bench]]
+name = "router_waf_bench"
+harness = false

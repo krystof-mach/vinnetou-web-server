@@ -1,0 +1,18 @@
+[package]
+name = "vinnetou-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Reverse proxy, load balancer, health checker, WebSocket upgrade, and FastCGI/SCGI/uWSGI client"
+
+[dependencies]
+vinnetou-core = { workspace = true }
+vinnetou-config = { workspace = true }
+vinnetou-sdk = { workspace = true }
+tokio = { workspace = true }
+bytes = { workspace = true }
+httparse = { workspace = true }
+arc-swap = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }

@@ -1,0 +1,264 @@
+#![forbid(unsafe_code)]
+//! Individually toggleable default hardening controls:
+//! Slowloris protection, URI/header/body size limits, path traversal canonicalization,
+//! dotfile protection, and security header injection / server banner masking.
+
+use glob::Pattern;
+use std::collections::BTreeMap;
+use std::time::Duration;
+use vinnetou_config::{
+    DotfileConfig, PathTraversalConfig, SecurityHeadersConfig, SizeLimitsConfig, SlowlorisConfig,
+};
+
+/// Result of evaluating a request against a hardening control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HardeningDecision {
+    Allow,
+    Block {
+        status: u16,
+        rule: String,
+        reason: String,
+    },
+}
+
+/// Checks URI length, total header bytes, and request body bytes when `size_limits.enabled`.
+pub fn evaluate_size_limits(
+    cfg: &SizeLimitsConfig,
+    uri_len: usize,
+    header_bytes: usize,
+    body_len: usize,
+) -> HardeningDecision {
+    if !cfg.enabled {
+        return HardeningDecision::Allow;
+    }
+    if uri_len > cfg.max_uri_bytes {
+        return HardeningDecision::Block {
+            status: 414,
+            rule: "size_limits.max_uri_bytes".into(),
+            reason: format!(
+                "URI length {uri_len} exceeds limit of {} bytes",
+                cfg.max_uri_bytes
+            ),
+        };
+    }
+    if header_bytes > cfg.max_header_bytes {
+        return HardeningDecision::Block {
+            status: 431,
+            rule: "size_limits.max_header_bytes".into(),
+            reason: format!(
+                "Header block size {header_bytes} exceeds limit of {} bytes",
+                cfg.max_header_bytes
+            ),
+        };
+    }
+    if body_len > cfg.max_body_bytes {
+        return HardeningDecision::Block {
+            status: 413,
+            rule: "size_limits.max_body_bytes".into(),
+            reason: format!(
+                "Body size {body_len} exceeds limit of {} bytes",
+                cfg.max_body_bytes
+            ),
+        };
+    }
+    HardeningDecision::Allow
+}
+
+/// Evaluates header read duration and byte throughput against Slowloris thresholds.
+pub fn evaluate_slowloris(
+    cfg: &SlowlorisConfig,
+    bytes_read: usize,
+    elapsed: Duration,
+) -> HardeningDecision {
+    if !cfg.enabled {
+        return HardeningDecision::Allow;
+    }
+    if elapsed.as_secs() > cfg.header_read_timeout_secs {
+        return HardeningDecision::Block {
+            status: 408,
+            rule: "slowloris_protection.header_read_timeout".into(),
+            reason: format!(
+                "Header read took {:?}, exceeding {}s timeout",
+                elapsed, cfg.header_read_timeout_secs
+            ),
+        };
+    }
+    let elapsed_secs = elapsed.as_secs_f64();
+    if elapsed_secs >= 1.0 {
+        let bps = bytes_read as f64 / elapsed_secs;
+        if bps < cfg.min_throughput_bps as f64 {
+            return HardeningDecision::Block {
+                status: 408,
+                rule: "slowloris_protection.min_throughput".into(),
+                reason: format!(
+                    "Client throughput {bps:.1} B/s below minimum {} B/s",
+                    cfg.min_throughput_bps
+                ),
+            };
+        }
+    }
+    HardeningDecision::Allow
+}
+
+/// Checks raw and decoded URI path for null bytes, backslashes, and `../` traversal escapes.
+pub fn evaluate_path_traversal(cfg: &PathTraversalConfig, raw_path: &str) -> HardeningDecision {
+    if !cfg.enabled {
+        return HardeningDecision::Allow;
+    }
+
+    if cfg.block_null_bytes && (raw_path.contains('\0') || raw_path.to_ascii_lowercase().contains("%00")) {
+        return HardeningDecision::Block {
+            status: 400,
+            rule: "path_traversal.null_byte".into(),
+            reason: "Null byte sequence detected in request path".into(),
+        };
+    }
+
+    let path_only = raw_path.split('?').next().unwrap_or(raw_path);
+    if has_traversal_segment(path_only) {
+        return HardeningDecision::Block {
+            status: 403,
+            rule: "path_traversal.escape_sequence".into(),
+            reason: "Path traversal sequence ('../') blocked".into(),
+        };
+    }
+
+    if cfg.block_encoded_traversal {
+        let decoded_once = percent_decode_lossy(path_only);
+        let decoded_twice = percent_decode_lossy(&decoded_once);
+        if has_traversal_segment(&decoded_once) || has_traversal_segment(&decoded_twice) {
+            return HardeningDecision::Block {
+                status: 403,
+                rule: "path_traversal.encoded_escape".into(),
+                reason: "Encoded path traversal sequence blocked".into(),
+            };
+        }
+    }
+
+    HardeningDecision::Allow
+}
+
+fn has_traversal_segment(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    normalized.split('/').any(|seg| seg == "..")
+}
+
+/// Percent-decodes ASCII `%XX` sequences for security inspection and path canonicalization.
+pub fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Blocks hidden/sensitive dotfiles (`.git`, `.env`, `.htaccess`, `.vinnetou.toml`, `.bak`, `.swp`)
+/// while respecting explicit `allow_patterns` such as `.well-known/*`.
+pub fn evaluate_dotfile_protection(cfg: &DotfileConfig, path: &str) -> HardeningDecision {
+    if !cfg.enabled {
+        return HardeningDecision::Allow;
+    }
+
+    let decoded = percent_decode_lossy(path.split('?').next().unwrap_or(path));
+    let trimmed = decoded.trim_start_matches('/');
+
+    for allow in &cfg.allow_patterns {
+        if let Ok(pat) = Pattern::new(allow) {
+            if pat.matches(trimmed) {
+                return HardeningDecision::Allow;
+            }
+        }
+    }
+
+    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    for pat_str in &cfg.blocked_patterns {
+        if let Ok(pat) = Pattern::new(&pat_str.to_ascii_lowercase()) {
+            if pat.matches(&trimmed.to_ascii_lowercase()) {
+                return HardeningDecision::Block {
+                    status: 403,
+                    rule: format!("dotfile_protection:{pat_str}"),
+                    reason: format!("Access to protected file matching '{pat_str}' is forbidden"),
+                };
+            }
+            for seg in &segments {
+                if pat.matches(&seg.to_ascii_lowercase()) {
+                    return HardeningDecision::Block {
+                        status: 403,
+                        rule: format!("dotfile_protection:{pat_str}"),
+                        reason: format!("Access to protected segment '{seg}' is forbidden"),
+                    };
+                }
+            }
+        }
+    }
+
+    HardeningDecision::Allow
+}
+
+/// Applies individually toggleable security headers and masks the `Server` banner.
+pub fn apply_security_headers(
+    cfg: &SecurityHeadersConfig,
+    is_tls: bool,
+    headers: &mut BTreeMap<String, String>,
+) {
+    if !cfg.enabled {
+        return;
+    }
+
+    if cfg.x_content_type_options {
+        headers
+            .entry("x-content-type-options".to_string())
+            .or_insert_with(|| "nosniff".to_string());
+    }
+
+    if let Some(ref frame_opt) = cfg.x_frame_options {
+        headers
+            .entry("x-frame-options".to_string())
+            .or_insert_with(|| frame_opt.clone());
+    }
+
+    if let Some(ref ref_pol) = cfg.referrer_policy {
+        headers
+            .entry("referrer-policy".to_string())
+            .or_insert_with(|| ref_pol.clone());
+    }
+
+    if cfg.strict_transport_security && is_tls {
+        headers
+            .entry("strict-transport-security".to_string())
+            .or_insert_with(|| "max-age=31536000; includeSubDomains".to_string());
+    }
+
+    if let Some(ref csp) = cfg.content_security_policy {
+        headers
+            .entry("content-security-policy".to_string())
+            .or_insert_with(|| csp.clone());
+    }
+
+    if cfg.server_banner_masking {
+        let banner = cfg
+            .custom_server_banner
+            .clone()
+            .unwrap_or_else(|| "Vinnetou".to_string());
+        headers.insert("server".to_string(), banner);
+    }
+}

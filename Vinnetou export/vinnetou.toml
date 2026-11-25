@@ -1,0 +1,146 @@
+# Vinnetou Production Deployment Configuration
+# Documentation & full schema: vinnetou.schema.json | Local Control Plane: http://127.0.0.1:9090
+
+[server]
+listen = "0.0.0.0:8080"
+https_listen = "0.0.0.0:8443"
+http3_enabled = true
+workers = 0
+max_connections = 100000
+io_engine = "auto"
+keep_alive_timeout_secs = 65
+graceful_shutdown_secs = 15
+includes = []
+
+[tls]
+# Modes: "auto" (ACME), "local" (Trusted Root CA), "custom" (BYO PEM), "off" (Plain HTTP)
+mode = "local"
+min_version = "1.2"
+max_version = "1.3"
+ocsp_stapling = true
+http_to_https_redirect = false
+
+[tls.local_ca]
+storage_dir = ".vinnetou-data/local-ca"
+common_name = "Vinnetou Local Development Root CA"
+organization = "Vinnetou Local PKI"
+validity_days = 3650
+auto_trust_os = false
+
+[tls.acme]
+directory_url = "https://acme-v02.api.letsencrypt.org/directory"
+challenge = "http01"
+storage_dir = ".vinnetou-data/acme"
+renew_before_days = 30
+staging = false
+
+[tls.hsts]
+enabled = true
+max_age_secs = 31536000
+include_subdomains = true
+preload = false
+
+[security.slowloris_protection]
+enabled = true
+header_read_timeout_secs = 5
+min_throughput_bps = 100
+
+[security.size_limits]
+enabled = true
+max_uri_bytes = 8192
+max_header_bytes = 16384
+max_body_bytes = 10485760
+
+[security.path_traversal_protection]
+enabled = true
+block_encoded_traversal = true
+block_null_bytes = true
+
+[security.dotfile_protection]
+enabled = true
+blocked_patterns = [".git*", ".env*", ".htaccess", ".vinnetou.toml", "*.bak", "*.swp"]
+allow_patterns = [".well-known/*"]
+
+[security.default_security_headers]
+enabled = true
+x_content_type_options = true
+x_frame_options = "SAMEORIGIN"
+referrer_policy = "strict-origin-when-cross-origin"
+strict_transport_security = true
+server_banner_masking = true
+
+[security.rate_limiting]
+enabled = true
+requests_per_second = 100
+burst = 200
+max_concurrent_per_ip = 128
+exempt_cidrs = ["127.0.0.1/32", "::1/128"]
+
+[security.waf]
+mode = "standard"
+sqli = true
+xss = true
+rce = true
+path_injection = true
+bad_bots = true
+inspect_body_bytes = 65536
+
+[security.auth]
+enabled = false
+
+[[vhosts]]
+id = "default"
+domains = ["localhost", "127.0.0.1"]
+root_dir = "./public"
+index_files = ["index.html", "index.htm"]
+allow_directory_overrides = true
+
+[vhosts.autoindex]
+enabled = false
+format = "html"
+show_hidden = false
+
+[vhosts.compression]
+enabled = true
+brotli = true
+zstd = true
+gzip = true
+deflate = true
+precompressed_files = true
+min_size_bytes = 512
+level = 5
+
+[[vhosts.routes]]
+path = "/healthz"
+methods = ["GET"]
+
+[vhosts.routes.handler]
+type = "respond"
+status = 200
+body = "{\"status\":\"ok\",\"server\":\"vinnetou\"}"
+content_type = "application/json"
+
+[observability.access_log]
+enabled = true
+path = "stdout"
+format = "json"
+buffer_capacity = 4096
+
+[observability.error_log]
+level = "info"
+path = "stderr"
+
+[observability.prometheus]
+enabled = true
+path = "/metrics"
+
+[observability.opentelemetry]
+enabled = false
+endpoint = "http://127.0.0.1:4318/v1/traces"
+service_name = "vinnetou"
+sample_rate_percent = 10
+
+[admin_ui]
+enabled = true
+bind_addr = "127.0.0.1:9090"
+allow_remote = false

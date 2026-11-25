@@ -1,0 +1,30 @@
+services:
+  apache2:
+    image: httpd:2.4-alpine
+    container_name: vinnetou-bench-apache2
+    ports:
+      - "18080:80"
+    volumes:
+      - ./apache2-event.conf:/usr/local/apache2/conf/httpd.conf:ro
+      - ../../public:/usr/local/apache2/htdocs:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 256M
+
+  vinnetou:
+    image: rust:1.83-alpine
+    container_name: vinnetou-bench-server
+    working_dir: /app
+    command: ["/app/target/release/vinnetou", "start", "-c", "/app/benchmarks/apache2-comparison/vinnetou-bench.toml", "--no-ui"]
+    ports:
+      - "18081:8080"
+      - "18443:8443"
+    volumes:
+      - ../..:/app:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 256M

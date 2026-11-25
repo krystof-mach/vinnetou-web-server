@@ -1,0 +1,11 @@
+/target/
+**/*.rs.bk
+Cargo.lock
+.vinnetou-data/
+*.vpkg
+*.pem
+*.key
+*.crt
+*.log
+.DS_Store
+Thumbs.db

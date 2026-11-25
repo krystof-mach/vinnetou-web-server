@@ -1,0 +1,36 @@
+[package]
+name = "vinnetou-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Universal TLS/HTTPS engine: ACME auto, Local Trusted Root CA, custom certs/mTLS, and SNI"
+
+[dependencies]
+vinnetou-core = { workspace = true }
+vinnetou-config = { workspace = true }
+tokio = { workspace = true }
+arc-swap = { workspace = true }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+rustls-pemfile = { workspace = true }
+rustls-rustcrypto = { workspace = true }
+x509-cert = { workspace = true }
+p256 = { workspace = true }
+der = { workspace = true }
+spki = { workspace = true }
+pkcs8 = { workspace = true }
+const-oid = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+hex = { workspace = true }
+notify = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3.14"

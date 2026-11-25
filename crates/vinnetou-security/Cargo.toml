@@ -1,0 +1,24 @@
+[package]
+name = "vinnetou-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Granular security shield: hardening toggles, GCRA rate limiter, Aho-Corasick WAF, CIDR/Basic/JWT/Forward auth"
+
+[dependencies]
+vinnetou-core = { workspace = true }
+vinnetou-config = { workspace = true }
+vinnetou-sdk = { workspace = true }
+dashmap = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+regex = { workspace = true }
+aho-corasick = { workspace = true }
+glob = { workspace = true }
+sha2 = { workspace = true }
+hmac = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+tokio = { workspace = true }

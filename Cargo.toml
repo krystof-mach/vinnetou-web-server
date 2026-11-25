@@ -1,0 +1,103 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/vinnetou-sdk",
+    "crates/vinnetou-core",
+    "crates/vinnetou-config",
+    "crates/vinnetou-tls",
+    "crates/vinnetou-security",
+    "crates/vinnetou-http",
+    "crates/vinnetou-proxy",
+    "crates/vinnetou-plugins",
+    "crates/vinnetou-ui",
+    "crates/vinnetou-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Vinnetou Contributors"]
+
+[workspace.dependencies]
+# Internal crates
+vinnetou-sdk = { path = "crates/vinnetou-sdk" }
+vinnetou-core = { path = "crates/vinnetou-core" }
+vinnetou-config = { path = "crates/vinnetou-config" }
+vinnetou-tls = { path = "crates/vinnetou-tls" }
+vinnetou-security = { path = "crates/vinnetou-security" }
+vinnetou-http = { path = "crates/vinnetou-http" }
+vinnetou-proxy = { path = "crates/vinnetou-proxy" }
+vinnetou-plugins = { path = "crates/vinnetou-plugins" }
+vinnetou-ui = { path = "crates/vinnetou-ui" }
+
+# Async & networking
+tokio = { version = "1.41", features = ["full"] }
+bytes = "1.9"
+http = "1.1"
+http-body-util = "0.1"
+httparse = "1.9"
+hyper = { version = "1.5", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+
+# Concurrency & state
+arc-swap = "1.7"
+dashmap = "6.1"
+parking_lot = "0.12"
+
+# Serialization, config & schema
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+toml_edit = "0.22"
+schemars = { version = "0.8", features = ["chrono"] }
+
+# Pure-Rust Cryptography, TLS & X.509 PKI
+ed25519-dalek = { version = "2.1", features = ["rand_core", "pkcs8", "pem"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+x509-cert = { version = "0.2.5", features = ["builder", "pem"] }
+der = { version = "0.7", features = ["pem", "std"] }
+spki = { version = "0.7", features = ["pem", "std"] }
+pkcs8 = { version = "0.10", features = ["pem", "std"] }
+const-oid = "0.9"
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+hex = "0.4"
+rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12", "logging"] }
+rustls-pki-types = "1.10"
+rustls-pemfile = "2.2"
+rustls-rustcrypto = "0.0.2-alpha"
+
+# Routing, WAF & filesystem watching
+matchit = "0.8"
+regex = "1.11"
+aho-corasick = "1.1"
+notify = "6.1"
+glob = "0.3"
+
+# Pure-Rust Compression
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+brotli = "7.0"
+ruzstd = "0.7"
+
+# Pure-Rust Sandboxed Plugins (Wasm + Lua)
+wasmi = "0.40"
+piccolo = "0.3"
+
+# Embedded UI, CLI, Observability & Utilities
+rust-embed = "8.5"
+clap = { version = "4.5", features = ["derive"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+strip = "symbols"
