@@ -38,7 +38,7 @@ http = "1.1"
 http-body-util = "0.1"
 httparse = "1.9"
 hyper = { version = "1.5", features = ["full"] }
-hyper-util = { version = "0.1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
 
 # Concurrency & state
 arc-swap = "1.7"
@@ -75,7 +75,7 @@ rustls-rustcrypto = "0.0.2-alpha"
 matchit = "0.8"
 regex = "1.11"
 aho-corasick = "1.1"
-notify = "6.1"
+notify = { version = "6.1", default-features = false, features = ["macos_kqueue", "crossbeam-channel"] }
 glob = "0.3"
 
 # Pure-Rust Compression
@@ -90,7 +90,7 @@ piccolo = "0.3"
 # Embedded UI, CLI, Observability & Utilities
 rust-embed = "8.5"
 clap = { version = "4.5", features = ["derive"] }
-chrono = { version = "0.4", features = ["serde"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "now", "oldtime", "serde"] }
 thiserror = "2.0"
 anyhow = "1.0"
 tracing = "0.1"

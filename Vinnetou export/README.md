@@ -1,10 +1,12 @@
-# Vinnetou Export — Ready-to-Deploy Windows & Linux Distribution
+# Vinnetou Export — Ready-to-Deploy Windows, Linux & macOS Distribution
 
-This folder contains the self-contained, release-optimized binaries for both **Windows** (`vinnetou.exe`) and **Linux x86_64** (`vinnetou-linux-x86_64`, statically linked via musl), complete with the embedded Control Plane Web GUI, default configuration, JSON Schema, starter `.vpkg` plugin, and Windows installation scripts.
+This folder contains the self-contained, release-optimized binaries for **Windows** (`vinnetou.exe`), **Linux x86_64** (`vinnetou-linux-x86_64`, statically linked via musl), **macOS Apple Silicon** (`vinnetou-macos-arm64`), and **macOS Intel** (`vinnetou-macos-x86_64`), complete with the embedded Control Plane Web GUI, default configuration, JSON Schema, starter `.vpkg` plugin, and Windows installation scripts.
 
 ## Contents
 - `vinnetou.exe` — Standalone Windows x86_64 single binary (supports direct double-click launch with zero arguments).
 - `vinnetou-linux-x86_64` — Standalone statically-linked Linux x86_64 ELF64 binary (zero shared library dependencies; works on Ubuntu, Debian, Alpine, Fedora, Arch).
+- `vinnetou-macos-arm64` — Standalone macOS Apple Silicon (M1–M4) `arm64` Mach-O binary (ad-hoc signed, self-contained against `/usr/lib/libSystem.B.dylib`).
+- `vinnetou-macos-x86_64` — Standalone macOS Intel `x86_64` Mach-O binary (self-contained against `/usr/lib/libSystem.B.dylib`).
 - `vinnetou.toml` — Default declarative server configuration.
 - `vinnetou.schema.json` — JSON Schema generated from `vinnetou-config`.
 - `public/index.html` — Default static web root page.
@@ -30,6 +32,18 @@ chmod +x vinnetou-linux-x86_64
 ./vinnetou-linux-x86_64 run       # foreground mode (Docker / systemd)
 ```
 (Running `./vinnetou-linux-x86_64` without arguments detaches immediately like `nginx` / `caddy start`, or use `./vinnetou-linux-x86_64 start --foreground -c vinnetou.toml` to keep it in the foreground.)
+
+## Quick Portable Run (macOS — Apple Silicon & Intel)
+Copy `vinnetou-macos-arm64` (M1–M4 Macs) or `vinnetou-macos-x86_64` (Intel Macs) (and optionally `vinnetou.toml` and `public/`) to your Mac:
+```bash
+chmod +x vinnetou-macos-arm64
+# Optional: clear browser/AirDrop quarantine flag if macOS Gatekeeper warns on downloaded binaries
+xattr -d com.apple.quarantine vinnetou-macos-arm64 2>/dev/null || true
+
+./vinnetou-macos-arm64            # starts detached background daemon (or use ./vinnetou-macos-x86_64 on Intel)
+./vinnetou-macos-arm64 stop       # stops background daemon
+./vinnetou-macos-arm64 run        # foreground mode (keep attached to terminal)
+```
 
 ## Install System / User-Wide on Windows
 ```powershell
