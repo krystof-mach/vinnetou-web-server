@@ -76,6 +76,12 @@ impl<T: Send + Sync + 'static> HotReloadEngine<T> {
         self.current.load_full()
     }
 
+    /// Zero-refcount-write guard read on the request hot path.
+    #[inline]
+    pub fn load_guard(&self) -> arc_swap::Guard<Arc<VersionedState<T>>> {
+        self.current.load()
+    }
+
     /// Atomically swaps in a new compiled runtime snapshot and stores the prior one for rollback.
     pub fn hot_swap(
         &self,

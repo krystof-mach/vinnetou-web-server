@@ -36,6 +36,11 @@ impl DirectoryOverrideCache {
         }
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.load().is_empty()
+    }
+
     /// Walks VHost document roots and pre-loads all `.vinnetou.toml` and `.htaccess` files into RAM.
     pub fn scan_roots(&self, roots: &[PathBuf]) -> Result<usize> {
         let mut map = HashMap::new();

@@ -11,6 +11,7 @@ use vinnetou_config::{
     TlsMode, VinnetouConfig, VirtualHostConfig,
 };
 use vinnetou_core::{Result, VinnetouError};
+use vinnetou_security::{CompiledSecurityPolicy, IpCidr};
 
 /// Compiled rewrite rule paired with its pre-compiled regex.
 #[derive(Clone)]
@@ -39,12 +40,17 @@ pub struct CompiledVhost {
     pub http_ports: Vec<u16>,
     pub https_ports: Vec<u16>,
     pub listen_ips: Vec<IpAddr>,
+    pub security: CompiledSecurityPolicy,
+    pub route_securities: Vec<Option<CompiledSecurityPolicy>>,
+    pub maintenance_allow: Vec<IpCidr>,
 }
 
 /// Multi-host Radix router compiled from `VinnetouConfig`.
 pub struct RouterTable {
     global_http_port: u16,
     global_https_port: Option<u16>,
+    pub global_security: CompiledSecurityPolicy,
+    pub trusted_proxies: Vec<IpCidr>,
     vhosts: Vec<CompiledVhost>,
 }
 
@@ -95,6 +101,13 @@ impl RouterTable {
             .map(|a| a.port());
 
         let mut vhosts = Vec::with_capacity(cfg.vhosts.len());
+        let global_security = CompiledSecurityPolicy::compile(cfg.security.clone());
+        let trusted_proxies: Vec<IpCidr> = cfg
+            .server
+            .trusted_proxies
+            .iter()
+            .filter_map(|s| IpCidr::parse(s).ok())
+            .collect();
 
         for vh in &cfg.vhosts {
             let effective_tls_mode = vh.tls.as_ref().map(|t| t.mode).unwrap_or(cfg.tls.mode);
@@ -121,6 +134,23 @@ impl RouterTable {
             let mut radix = matchit::Router::new();
             let mut glob_routes = Vec::new();
             let mut route_rewrites = Vec::with_capacity(vh.routes.len());
+            let mut route_securities = Vec::with_capacity(vh.routes.len());
+            let vh_base_sec = match vh.security {
+                Some(ref ov) => cfg.security.merged_with(ov),
+                None => cfg.security.clone(),
+            };
+            let vh_security = CompiledSecurityPolicy::compile(vh_base_sec.clone());
+            let maintenance_allow: Vec<IpCidr> = vh
+                .maintenance
+                .as_ref()
+                .map(|m| {
+                    m.allow_ips
+                        .iter()
+                        .filter_map(|s| IpCidr::parse(s).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+
             for (r_idx, route) in vh.routes.iter().enumerate() {
                 if !route.path.contains('{') && route.path.contains('*') {
                     let pattern = Pattern::new(&route.path).map_err(|e| {
@@ -139,6 +169,12 @@ impl RouterTable {
                     })?;
                 }
                 route_rewrites.push(compile_rewrites(&route.rewrites)?);
+                route_securities.push(
+                    route
+                        .security
+                        .as_ref()
+                        .map(|ov| CompiledSecurityPolicy::compile(vh_base_sec.merged_with(ov))),
+                );
             }
 
             let rewrites = compile_rewrites(&vh.rewrites)?;
@@ -152,12 +188,17 @@ impl RouterTable {
                 http_ports,
                 https_ports,
                 listen_ips,
+                security: vh_security,
+                route_securities,
+                maintenance_allow,
             });
         }
 
         Ok(Self {
             global_http_port,
             global_https_port,
+            global_security,
+            trusted_proxies,
             vhosts,
         })
     }

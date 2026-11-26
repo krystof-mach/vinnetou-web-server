@@ -73,6 +73,9 @@ vinnetou.exe migrate-apache C:\path\to\httpd.conf --out vinnetou.toml
 ```
 
 ## Key Configuration Highlights
+- **In-Memory Static RAM Cache & Edge Micro-Cache (`[cache]`)**: Caches hot static assets (`max_file_bytes = 524288`, lazy `.br`/`.zst`/`.gz` encodings, `stat_ttl_ms = 500`) in zero-copy `Bytes` with automatic `Cache-Control` / `immutable` support (`static_max_age_secs`, `immutable_assets`), plus short-TTL `cache_ttl_secs` Edge Micro-Caching (`X-Cache-Status: HIT|MISS|BYPASS`) on dynamic proxy/FastCGI routes.
+- **Upstream HTTP/1.1 Keep-Alive Connection Pooling**: Reuses persistent backend TCP sockets (`keepalive_connections = 32` per upstream pool) with transparent stale-socket reconnect instead of opening a fresh TCP handshake per request.
+- **Professional Hosting Built-Ins**: SPA/front-controller `try_files` (`["$uri", "$uri/", "/index.html"]` or `=404`), CIDR-verified `server.trusted_proxies` + `real_ip_header`, declarative per-vhost/route `[vhosts.cors]` preflight & headers, zero-downtime `[vhosts.maintenance]` (`503` + `Retry-After` + `allow_ips`), and automatic `X-Request-ID` request correlation.
 - **Per-VHost Ports & Hot-Reload**: Add `ports = [8081]` and/or `https_ports = [8444]` to any `[[vhosts]]` block for port-isolated virtual hosting. Multiple vhosts can share a port by `domains` (SNI/Host), and `vinnetou reload` adds/removes port listeners with zero downtime.
 - **Slowloris Protection (`[security.slowloris_protection]`)**: Enforces `header_read_timeout_secs` and `min_throughput_bps` across HTTP/1.1, TLS, and body streams, returning `408 Request Timeout` and closing stalled connections immediately (supports per-vhost overrides under `[vhosts.security.slowloris_protection]`).
 - **PHP-FPM / FastCGI (`*.php`)**: Route extension globs such as `path = "*.php"` to a `type = "fast_cgi"` handler backed by a `protocol = "fast_cgi"` upstream pool (active healthchecks verify TCP reachability without sending HTTP `/healthz` probes).

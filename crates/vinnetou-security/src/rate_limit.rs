@@ -52,6 +52,17 @@ impl GcraRateLimiter {
         self.check_request_at(ip, cfg, now_ns)
     }
 
+    /// Pre-compiled variant avoiding repeated CIDR parsing per request.
+    pub fn check_request_compiled(
+        &self,
+        ip: IpAddr,
+        cfg: &RateLimitConfig,
+        exempt_cidrs: &[IpCidr],
+    ) -> RateLimitDecision {
+        let now_ns = self.started_at.elapsed().as_nanos() as u64;
+        self.check_request_at_compiled(ip, cfg, exempt_cidrs, now_ns)
+    }
+
     /// Deterministic timestamp variant of GCRA evaluation (expressed in nanoseconds since boot).
     pub fn check_request_at(
         &self,
@@ -66,7 +77,6 @@ impl GcraRateLimiter {
                 reset_secs: 0,
             };
         }
-
         if is_exempt_ip(ip, &cfg.exempt_cidrs) {
             return RateLimitDecision::Allowed {
                 limit: cfg.burst,
@@ -74,7 +84,39 @@ impl GcraRateLimiter {
                 reset_secs: 0,
             };
         }
+        self.check_request_at_inner(ip, cfg, now_ns)
+    }
 
+    fn check_request_at_compiled(
+        &self,
+        ip: IpAddr,
+        cfg: &RateLimitConfig,
+        exempt_cidrs: &[IpCidr],
+        now_ns: u64,
+    ) -> RateLimitDecision {
+        if !cfg.enabled || cfg.requests_per_second == 0 {
+            return RateLimitDecision::Allowed {
+                limit: cfg.burst,
+                remaining: cfg.burst,
+                reset_secs: 0,
+            };
+        }
+        if exempt_cidrs.iter().any(|c| c.contains(ip)) {
+            return RateLimitDecision::Allowed {
+                limit: cfg.burst,
+                remaining: cfg.burst,
+                reset_secs: 0,
+            };
+        }
+        self.check_request_at_inner(ip, cfg, now_ns)
+    }
+
+    fn check_request_at_inner(
+        &self,
+        ip: IpAddr,
+        cfg: &RateLimitConfig,
+        now_ns: u64,
+    ) -> RateLimitDecision {
         let rps = u64::from(cfg.requests_per_second.max(1));
         let burst = u64::from(cfg.burst.max(1));
         let emission_interval_ns = 1_000_000_000u64 / rps;
@@ -124,6 +166,30 @@ impl GcraRateLimiter {
         if !cfg.enabled || cfg.max_concurrent_per_ip == 0 || is_exempt_ip(ip, &cfg.exempt_cidrs) {
             return Ok(ConnectionPermit { counter: None });
         }
+        self.acquire_connection_inner(ip, cfg)
+    }
+
+    /// Pre-compiled variant of `acquire_connection` avoiding CIDR parsing.
+    pub fn acquire_connection_compiled(
+        &self,
+        ip: IpAddr,
+        cfg: &RateLimitConfig,
+        exempt_cidrs: &[IpCidr],
+    ) -> std::result::Result<ConnectionPermit, String> {
+        if !cfg.enabled
+            || cfg.max_concurrent_per_ip == 0
+            || exempt_cidrs.iter().any(|c| c.contains(ip))
+        {
+            return Ok(ConnectionPermit { counter: None });
+        }
+        self.acquire_connection_inner(ip, cfg)
+    }
+
+    fn acquire_connection_inner(
+        &self,
+        ip: IpAddr,
+        cfg: &RateLimitConfig,
+    ) -> std::result::Result<ConnectionPermit, String> {
 
         let counter = self
             .active_conns

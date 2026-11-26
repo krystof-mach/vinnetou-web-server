@@ -11,6 +11,16 @@ io_engine = "auto"
 keep_alive_timeout_secs = 65
 graceful_shutdown_secs = 15
 includes = []
+# Real client IP extraction behind reverse proxies / CDN (CIDR allowlist)
+trusted_proxies = []
+real_ip_header = "x-forwarded-for"
+
+[cache]
+enabled = true
+max_entries = 2048
+max_file_bytes = 524288
+stat_ttl_ms = 500
+proxy_microcache_enabled = true
 
 [tls]
 # Modes: "auto" (ACME), "local" (Trusted Root CA), "custom" (BYO PEM), "off" (Plain HTTP)
@@ -96,7 +106,23 @@ domains = ["localhost", "127.0.0.1"]
 # https_ports = [8444]
 root_dir = "./public"
 index_files = ["index.html", "index.htm"]
+# SPA / front-controller fallback chain (e.g. ["$uri", "$uri/", "/index.html"])
+try_files = []
+# Static caching headers (e.g. static_max_age_secs = 31536000, immutable_assets = true)
+# static_max_age_secs = 3600
+# immutable_assets = false
 allow_directory_overrides = true
+
+# Optional declarative CORS & Maintenance mode per vhost:
+# [vhosts.cors]
+# enabled = true
+# allow_origins = ["https://app.example.com"]
+#
+# [vhosts.maintenance]
+# enabled = false
+# status = 503
+# retry_after_secs = 300
+# allow_ips = ["10.0.0.0/8"]
 
 [vhosts.autoindex]
 enabled = false

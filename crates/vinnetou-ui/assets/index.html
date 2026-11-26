@@ -630,8 +630,16 @@
           <div><label>Worker Threads (0 = Auto CPU)</label><input type="number" id="srv-workers" onchange="cfgSet('server.workers',Number(this.value))" /></div>
           <div><label>Async I/O Engine</label><select id="srv-io" onchange="cfgSet('server.io_engine',this.value)"><option value="auto">auto</option><option value="tokio">tokio</option><option value="io_uring">io_uring</option></select></div>
           <div><label>Keep-Alive Timeout (seconds)</label><input type="number" id="srv-ka" onchange="cfgSet('server.keep_alive_timeout_secs',Number(this.value))" /></div>
+          <div><label>Trusted Proxy CIDRs (comma-separated)</label><input type="text" class="mono" placeholder="127.0.0.1/32, 10.0.0.0/8" id="srv-proxies" onchange="cfgSet('server.trusted_proxies',this.value.split(',').map(s=>s.trim()).filter(Boolean))" /></div>
+          <div><label>Real-IP Header</label><input type="text" class="mono" id="srv-realip" onchange="cfgSet('server.real_ip_header',this.value||'x-forwarded-for')" /></div>
+          <div><label>Cache Max Entries</label><input type="number" id="cache-max" onchange="cfgSet('cache.max_entries',Number(this.value))" /></div>
+          <div><label>Cache Stat TTL (ms)</label><input type="number" id="cache-ttl" onchange="cfgSet('cache.stat_ttl_ms',Number(this.value))" /></div>
         </div>
         <div class="toggle-grid" style="margin-top:1rem">
+          <div class="toggle-row">
+            <div class="toggle-info"><span class="toggle-title">In-Memory Static &amp; Edge Micro-Cache</span><span class="toggle-desc">Zero-syscall static RAM cache &amp; short-TTL dynamic response cache</span></div>
+            <input type="checkbox" id="cache-en" onchange="cfgSet('cache.enabled',this.checked)" />
+          </div>
           <div class="toggle-row">
             <div class="toggle-info"><span class="toggle-title">HTTP/3 &amp; QUIC Endpoint</span><span class="toggle-desc">Bind QUIC UDP listener &amp; advertise Alt-Svc: h3</span></div>
             <input type="checkbox" id="srv-h3" onchange="cfgSet('server.http3_enabled',this.checked)" />
@@ -1021,6 +1029,11 @@ function bindQuickForms() {
   document.getElementById("srv-workers").value = c.server?.workers || 0;
   document.getElementById("srv-io").value = c.server?.io_engine || "auto";
   document.getElementById("srv-ka").value = c.server?.keep_alive_timeout_secs || 65;
+  document.getElementById("srv-proxies").value = (c.server?.trusted_proxies || []).join(", ");
+  document.getElementById("srv-realip").value = c.server?.real_ip_header || "x-forwarded-for";
+  document.getElementById("cache-en").checked = c.cache?.enabled !== false;
+  document.getElementById("cache-max").value = c.cache?.max_entries ?? 2048;
+  document.getElementById("cache-ttl").value = c.cache?.stat_ttl_ms ?? 500;
   document.getElementById("srv-h3").checked = !!c.server?.http3_enabled;
   document.getElementById("obs-prom").checked = !!c.observability?.prometheus?.enabled;
   document.getElementById("obs-otel").checked = !!c.observability?.opentelemetry?.enabled;
@@ -1086,6 +1099,7 @@ function renderVhostsAndUpstreams() {
         <div><label>HTTP Ports (comma-separated)</label><input type="text" class="mono" placeholder="global" value="${(vh.ports||[]).join(', ')}" onchange="state.config.vhosts[${i}].ports=this.value.split(',').map(s=>Number(s.trim())).filter(n=>Number.isInteger(n)&&n>0&&n<=65535)" /></div>
         <div><label>HTTPS Ports (comma-separated)</label><input type="text" class="mono" placeholder="global" value="${(vh.https_ports||[]).join(', ')}" onchange="state.config.vhosts[${i}].https_ports=this.value.split(',').map(s=>Number(s.trim())).filter(n=>Number.isInteger(n)&&n>0&&n<=65535)" /></div>
         <div><label>Document Root</label><input type="text" class="mono" value="${vh.root_dir||''}" onchange="state.config.vhosts[${i}].root_dir=this.value||null" /></div>
+        <div><label>Try Files (comma-separated, e.g. $uri, $uri/, /index.html)</label><input type="text" class="mono" placeholder="$uri, $uri/, /index.html" value="${(vh.try_files||[]).join(', ')}" onchange="state.config.vhosts[${i}].try_files=this.value.split(',').map(s=>s.trim()).filter(Boolean)" /></div>
         <div><label>Routing Summary</label><input type="text" readonly value="${(vh.routes||[]).length} route(s), ${(vh.rewrites||[]).length} rewrite(s)" /></div>
       </div>
     </div>
@@ -1118,6 +1132,7 @@ function addDefaultVhost() {
     https_ports: [],
     root_dir: "./public",
     index_files: ["index.html"],
+    try_files: [],
     autoindex: { enabled: false, format: "html", show_hidden: false },
     compression: { enabled: true, brotli: true, zstd: true, gzip: true, deflate: true, precompressed_files: true, min_size_bytes: 512, level: 5 },
     allow_directory_overrides: true,

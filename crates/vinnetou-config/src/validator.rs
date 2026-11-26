@@ -182,6 +182,7 @@ pub fn validate_config(config: &VinnetouConfig) -> ValidationReport {
         }
     }
 
+    validate_cidr_list("server.trusted_proxies", &config.server.trusted_proxies, &mut diags);
     validate_cidr_list("security.rate_limiting.exempt_cidrs", &config.security.rate_limiting.exempt_cidrs, &mut diags);
     validate_cidr_list("security.auth.ip_allowlist", &config.security.auth.ip_allowlist, &mut diags);
     validate_cidr_list("security.auth.ip_denylist", &config.security.auth.ip_denylist, &mut diags);
@@ -602,6 +603,38 @@ fn validate_vhost(
         validate_tls_section(&format!("vhosts[{v_idx}].tls"), tls, diags);
     }
 
+    if let Some(ref maint) = vhost.maintenance {
+        validate_cidr_list(
+            &format!("vhosts[{v_idx}].maintenance.allow_ips"),
+            &maint.allow_ips,
+            diags,
+        );
+    }
+
+    for (tf_idx, token) in vhost.try_files.iter().enumerate() {
+        if !token.starts_with('$') && !token.starts_with('/') && !token.starts_with('=') {
+            diags.push(ConfigDiagnostic {
+                code: "E060".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: format!("vhosts[{v_idx}].try_files[{tf_idx}]"),
+                message: format!("Invalid try_files token '{token}'"),
+                hint: Some("Tokens must start with '$' (e.g. '$uri'), '/' (e.g. '/index.html'), or '=' (e.g. '=404')".into()),
+            });
+        }
+    }
+
+    if let Some(ref cors) = vhost.cors {
+        if cors.enabled && cors.allow_credentials && cors.allow_origins.iter().any(|o| o == "*") {
+            diags.push(ConfigDiagnostic {
+                code: "W061".into(),
+                severity: DiagnosticSeverity::Warning,
+                field_path: format!("vhosts[{v_idx}].cors.allow_origins"),
+                message: "CORS allow_credentials = true with wildcard '*' origin is rejected by browsers".into(),
+                hint: Some("Specify explicit allowed origin URLs when allow_credentials = true".into()),
+            });
+        }
+    }
+
     for (r_idx, rw) in vhost.rewrites.iter().enumerate() {
         if let Err(err) = Regex::new(&rw.pattern) {
             diags.push(ConfigDiagnostic {
@@ -626,6 +659,19 @@ fn validate_vhost(
         }
 
         match &route.handler {
+            RouteHandlerConfig::Static { try_files, .. } => {
+                for (tf_idx, token) in try_files.iter().enumerate() {
+                    if !token.starts_with('$') && !token.starts_with('/') && !token.starts_with('=') {
+                        diags.push(ConfigDiagnostic {
+                            code: "E060".into(),
+                            severity: DiagnosticSeverity::Error,
+                            field_path: format!("vhosts[{v_idx}].routes[{rt_idx}].handler.try_files[{tf_idx}]"),
+                            message: format!("Invalid try_files token '{token}'"),
+                            hint: Some("Tokens must start with '$', '/', or '='".into()),
+                        });
+                    }
+                }
+            }
             RouteHandlerConfig::Proxy { upstream, .. } => {
                 if !ctx.upstream_names.contains(upstream) && !upstream.contains(':') {
                     diags.push(ConfigDiagnostic {

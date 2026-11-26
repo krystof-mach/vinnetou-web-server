@@ -25,7 +25,7 @@ pub enum CircuitState {
     HalfOpen,
 }
 
-/// Live health, weight, and circuit state of a single upstream backend server.
+/// Live health, weight, idle keep-alive socket pool, and circuit state of a single upstream backend server.
 pub struct BackendNode {
     pub address: String,
     pub weight: u32,
@@ -35,6 +35,7 @@ pub struct BackendNode {
     failures: AtomicU32,
     successes: AtomicU32,
     circuit: Mutex<CircuitState>,
+    idle_streams: Mutex<Vec<TcpStream>>,
 }
 
 impl BackendNode {
@@ -48,6 +49,30 @@ impl BackendNode {
             failures: AtomicU32::new(0),
             successes: AtomicU32::new(0),
             circuit: Mutex::new(CircuitState::Closed),
+            idle_streams: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Pops a healthy idle keep-alive `TcpStream` if available, discarding closed/stale sockets.
+    pub fn take_idle_stream(&self) -> Option<TcpStream> {
+        loop {
+            let stream = self.idle_streams.lock().pop()?;
+            let mut probe = [0u8; 1];
+            match stream.try_read(&mut probe) {
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => return Some(stream),
+                _ => continue,
+            }
+        }
+    }
+
+    /// Returns a reusable keep-alive `TcpStream` to the idle pool up to `max_idle`.
+    pub fn put_idle_stream(&self, stream: TcpStream, max_idle: usize) {
+        if max_idle == 0 {
+            return;
+        }
+        let mut guard = self.idle_streams.lock();
+        if guard.len() < max_idle {
+            guard.push(stream);
         }
     }
 

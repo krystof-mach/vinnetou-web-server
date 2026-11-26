@@ -388,6 +388,8 @@ async fn cmd_start(config_path: PathBuf, no_ui: bool, foreground: bool) -> Resul
                     rewrites: Vec::new(),
                     headers: Vec::new(),
                     security: None,
+                    cors: None,
+                    cache_ttl_secs: None,
                     lua_script: None,
                 });
             }
@@ -796,22 +798,26 @@ fn cmd_migrate_apache(input: &PathBuf, out: Option<&std::path::Path>) -> Result<
 }
 
 async fn cmd_bench(config_path: &PathBuf, requests: usize, concurrency: usize) -> Result<()> {
-    let cfg = load_or_default_config(config_path)?;
+    anchor_working_dir(config_path);
+    let mut cfg = load_or_default_config(config_path)?;
+    cfg.observability.access_log.enabled = false;
     let telemetry = Arc::new(TelemetryRegistry::new());
     let resolver = Arc::new(DynamicSniResolver::from_config(&cfg)?);
     let plugins = Arc::new(PluginManager::new(Arc::clone(&telemetry)));
+
+    let per_worker = (requests / concurrency.max(1)).max(1);
+    let total = per_worker * concurrency.max(1);
+
+    // Phase 1: In-Memory Engine Pipeline Benchmark
     let server = Arc::new(VinnetouServer::new(
-        cfg,
-        resolver,
-        plugins,
+        cfg.clone(),
+        Arc::clone(&resolver),
+        Arc::clone(&plugins),
         Arc::clone(&telemetry),
         None,
     )?);
 
-    let per_worker = (requests / concurrency.max(1)).max(1);
-    let total = per_worker * concurrency.max(1);
     let start = Instant::now();
-
     let mut handles = Vec::with_capacity(concurrency);
     for _ in 0..concurrency {
         let srv = Arc::clone(&server);
@@ -820,8 +826,9 @@ async fn cmd_bench(config_path: &PathBuf, requests: usize, concurrency: usize) -
             for _ in 0..per_worker {
                 let t0 = Instant::now();
                 let resp = srv
-                    .handle_http_request(
+                    .handle_http_request_bytes(
                         loopback_ip(),
+                        None,
                         true,
                         "GET",
                         "/",
@@ -843,7 +850,6 @@ async fn cmd_bench(config_path: &PathBuf, requests: usize, concurrency: usize) -
     }
     let elapsed = start.elapsed();
     all_lats.sort_unstable();
-
     let p50 = all_lats.get(all_lats.len() / 2).copied().unwrap_or(0);
     let p95 = all_lats
         .get((all_lats.len() * 95) / 100)
@@ -856,12 +862,136 @@ async fn cmd_bench(config_path: &PathBuf, requests: usize, concurrency: usize) -
     let rps = total as f64 / elapsed.as_secs_f64().max(0.0001);
 
     println!("=== Vinnetou Self-Diagnostic Benchmark ===");
-    println!("Requests:    {total} (concurrency={concurrency})");
-    println!("Elapsed:     {:.3}s", elapsed.as_secs_f64());
-    println!("Throughput:  {rps:.1} req/s");
-    println!("Latency p50: {p50} us");
-    println!("Latency p95: {p95} us");
-    println!("Latency p99: {p99} us");
+    println!("[1/2] Engine Pipeline (in-memory zero-copy):");
+    println!("  Requests:    {total} (concurrency={concurrency})");
+    println!("  Elapsed:     {:.3}s", elapsed.as_secs_f64());
+    println!("  Throughput:  {rps:.1} req/s");
+    println!("  Latency p50: {p50} us | p95: {p95} us | p99: {p99} us");
+
+    // Phase 2: Live TCP HTTP/1.1 Keep-Alive Socket Benchmark
+    let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let tcp_port = probe.local_addr()?.port();
+    drop(probe);
+
+    let mut tcp_cfg = cfg;
+    tcp_cfg.server.listen = format!("127.0.0.1:{tcp_port}");
+    tcp_cfg.server.https_listen = None;
+    tcp_cfg.tls.mode = vinnetou_config::TlsMode::Off;
+    tcp_cfg.vhosts.iter_mut().for_each(|v| {
+        v.ports.clear();
+        v.https_ports.clear();
+    });
+
+    let tcp_telemetry = Arc::new(TelemetryRegistry::new());
+    let tcp_resolver = Arc::new(DynamicSniResolver::from_config(&tcp_cfg)?);
+    let tcp_plugins = Arc::new(PluginManager::new(Arc::clone(&tcp_telemetry)));
+    let tcp_server = Arc::new(VinnetouServer::new(
+        tcp_cfg,
+        tcp_resolver,
+        tcp_plugins,
+        tcp_telemetry,
+        None,
+    )?);
+
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let srv_task = tokio::spawn({
+        let s = Arc::clone(&tcp_server);
+        async move {
+            let _ = s.serve_forever(sd_rx).await;
+        }
+    });
+
+    for _ in 0..40 {
+        if tokio::net::TcpStream::connect(("127.0.0.1", tcp_port))
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+
+    let tcp_start = Instant::now();
+    let mut tcp_handles = Vec::with_capacity(concurrency);
+    let req_wire = format!("GET / HTTP/1.1\r\nHost: localhost:{tcp_port}\r\nConnection: keep-alive\r\n\r\n");
+    for _ in 0..concurrency {
+        let req_bytes = req_wire.clone().into_bytes();
+        tcp_handles.push(tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut lats = Vec::with_capacity(per_worker);
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", tcp_port)).await?;
+            let _ = stream.set_nodelay(true);
+            let mut buf = [0u8; 8192];
+            let mut acc = Vec::with_capacity(1024);
+            for _ in 0..per_worker {
+                let t0 = Instant::now();
+                stream.write_all(&req_bytes).await?;
+                acc.clear();
+                let mut content_len: Option<usize> = None;
+                let mut header_end: Option<usize> = None;
+                loop {
+                    let n = stream.read(&mut buf).await?;
+                    if n == 0 {
+                        break;
+                    }
+                    acc.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hend = pos + 4;
+                            header_end = Some(hend);
+                            let head_str = String::from_utf8_lossy(&acc[..pos]);
+                            for line in head_str.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().ok();
+                                    }
+                                }
+                            }
+                            if let Some(cl) = content_len {
+                                if acc.len() >= hend + cl {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    } else if let (Some(hend), Some(cl)) = (header_end, content_len) {
+                        if acc.len() >= hend + cl {
+                            break;
+                        }
+                    }
+                }
+                lats.push(t0.elapsed().as_micros() as u64);
+            }
+            Ok::<Vec<u64>, anyhow::Error>(lats)
+        }));
+    }
+
+    let mut tcp_lats = Vec::with_capacity(total);
+    for h in tcp_handles {
+        tcp_lats.extend(h.await??);
+    }
+    let tcp_elapsed = tcp_start.elapsed();
+    let _ = sd_tx.send(true);
+    srv_task.abort();
+
+    tcp_lats.sort_unstable();
+    let tp50 = tcp_lats.get(tcp_lats.len() / 2).copied().unwrap_or(0);
+    let tp95 = tcp_lats
+        .get((tcp_lats.len() * 95) / 100)
+        .copied()
+        .unwrap_or(0);
+    let tp99 = tcp_lats
+        .get((tcp_lats.len() * 99) / 100)
+        .copied()
+        .unwrap_or(0);
+    let trps = total as f64 / tcp_elapsed.as_secs_f64().max(0.0001);
+
+    println!("[2/2] Live TCP HTTP/1.1 Keep-Alive:");
+    println!("  Requests:    {total} (concurrency={concurrency})");
+    println!("  Elapsed:     {:.3}s", tcp_elapsed.as_secs_f64());
+    println!("  Throughput:  {trps:.1} req/s");
+    println!("  Latency p50: {tp50} us | p95: {tp95} us | p99: {tp99} us");
     Ok(())
 }
 

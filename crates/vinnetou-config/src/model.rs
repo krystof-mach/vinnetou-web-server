@@ -15,6 +15,7 @@ pub struct VinnetouConfig {
     pub server: ServerSection,
     pub tls: TlsSection,
     pub security: SecuritySection,
+    pub cache: CacheSection,
     pub vhosts: Vec<VirtualHostConfig>,
     pub upstreams: Vec<UpstreamPoolConfig>,
     pub plugins: Vec<PluginEntryConfig>,
@@ -29,12 +30,36 @@ impl Default for VinnetouConfig {
             server: ServerSection::default(),
             tls: TlsSection::default(),
             security: SecuritySection::default(),
+            cache: CacheSection::default(),
             vhosts: vec![VirtualHostConfig::default()],
             upstreams: Vec::new(),
             plugins: Vec::new(),
             license: LicenseSection::default(),
             observability: ObservabilitySection::default(),
             admin_ui: AdminUiSection::default(),
+        }
+    }
+}
+
+/// High-speed in-memory static asset cache & edge dynamic micro-cache settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct CacheSection {
+    pub enabled: bool,
+    pub max_entries: usize,
+    pub max_file_bytes: usize,
+    pub stat_ttl_ms: u64,
+    pub proxy_microcache_enabled: bool,
+}
+
+impl Default for CacheSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entries: 2048,
+            max_file_bytes: 524_288,
+            stat_ttl_ms: 500,
+            proxy_microcache_enabled: true,
         }
     }
 }
@@ -103,7 +128,7 @@ pub struct IncludeFileConfig {
     pub plugins: Vec<PluginEntryConfig>,
 }
 
-/// Global server listener, worker runtime, and `include` configuration.
+/// Global server listener, worker runtime, trusted proxies, and `include` configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ServerSection {
@@ -117,6 +142,13 @@ pub struct ServerSection {
     pub graceful_shutdown_secs: u64,
     #[serde(alias = "include")]
     pub includes: Vec<String>,
+    pub trusted_proxies: Vec<String>,
+    #[serde(default = "default_real_ip_header")]
+    pub real_ip_header: String,
+}
+
+fn default_real_ip_header() -> String {
+    "x-forwarded-for".to_string()
 }
 
 impl Default for ServerSection {
@@ -131,6 +163,8 @@ impl Default for ServerSection {
             keep_alive_timeout_secs: 65,
             graceful_shutdown_secs: 15,
             includes: Vec::new(),
+            trusted_proxies: Vec::new(),
+            real_ip_header: default_real_ip_header(),
         }
     }
 }
@@ -581,15 +615,83 @@ pub struct VirtualHostConfig {
     pub https_ports: Vec<u16>,
     pub root_dir: Option<String>,
     pub index_files: Vec<String>,
+    pub try_files: Vec<String>,
+    pub static_max_age_secs: Option<u64>,
+    pub immutable_assets: bool,
     pub autoindex: AutoIndexConfig,
     pub compression: CompressionConfig,
     pub allow_directory_overrides: bool,
     pub tls: Option<TlsSection>,
     pub security: Option<SecurityOverrideConfig>,
+    pub cors: Option<CorsConfig>,
+    pub maintenance: Option<MaintenanceConfig>,
     pub routes: Vec<RouteConfig>,
     pub rewrites: Vec<RewriteRuleConfig>,
     pub headers: Vec<HeaderRuleConfig>,
     pub error_pages: BTreeMap<String, String>,
+}
+
+/// Declarative Cross-Origin Resource Sharing (CORS) policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct CorsConfig {
+    pub enabled: bool,
+    pub allow_origins: Vec<String>,
+    pub allow_methods: Vec<String>,
+    pub allow_headers: Vec<String>,
+    pub expose_headers: Vec<String>,
+    pub allow_credentials: bool,
+    pub max_age_secs: u64,
+}
+
+impl Default for CorsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_origins: vec!["*".to_string()],
+            allow_methods: vec![
+                "GET".into(),
+                "HEAD".into(),
+                "POST".into(),
+                "PUT".into(),
+                "PATCH".into(),
+                "DELETE".into(),
+                "OPTIONS".into(),
+            ],
+            allow_headers: vec![
+                "Content-Type".into(),
+                "Authorization".into(),
+                "X-Requested-With".into(),
+                "X-Request-ID".into(),
+            ],
+            expose_headers: Vec::new(),
+            allow_credentials: false,
+            max_age_secs: 86_400,
+        }
+    }
+}
+
+/// Instant per-VHost maintenance mode (`503 Service Unavailable` + `Retry-After`) with CIDR allowlist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct MaintenanceConfig {
+    pub enabled: bool,
+    pub status: u16,
+    pub retry_after_secs: u64,
+    pub message: Option<String>,
+    pub allow_ips: Vec<String>,
+}
+
+impl Default for MaintenanceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            status: 503,
+            retry_after_secs: 60,
+            message: None,
+            allow_ips: Vec::new(),
+        }
+    }
 }
 
 fn deserialize_port_list<'de, D>(deserializer: D) -> std::result::Result<Vec<u16>, D::Error>
@@ -679,11 +781,16 @@ impl Default for VirtualHostConfig {
             https_ports: Vec::new(),
             root_dir: Some("./public".to_string()),
             index_files: vec!["index.html".to_string(), "index.htm".to_string()],
+            try_files: Vec::new(),
+            static_max_age_secs: None,
+            immutable_assets: false,
             autoindex: AutoIndexConfig::default(),
             compression: CompressionConfig::default(),
             allow_directory_overrides: true,
             tls: None,
             security: None,
+            cors: None,
+            maintenance: None,
             routes: Vec::new(),
             rewrites: Vec::new(),
             headers: Vec::new(),
@@ -746,6 +853,8 @@ pub enum RouteHandlerConfig {
     Static {
         root_dir: Option<String>,
         strip_prefix: Option<String>,
+        #[serde(default)]
+        try_files: Vec<String>,
     },
     Proxy {
         upstream: String,
@@ -782,6 +891,10 @@ pub struct RouteConfig {
     pub headers: Vec<HeaderRuleConfig>,
     #[serde(default)]
     pub security: Option<SecurityOverrideConfig>,
+    #[serde(default)]
+    pub cors: Option<CorsConfig>,
+    #[serde(default)]
+    pub cache_ttl_secs: Option<u64>,
     #[serde(default)]
     pub lua_script: Option<String>,
 }
@@ -882,6 +995,12 @@ pub struct UpstreamPoolConfig {
     pub retries: u32,
     pub connect_timeout_ms: u64,
     pub request_timeout_ms: u64,
+    #[serde(default = "default_keepalive_conns")]
+    pub keepalive_connections: usize,
+}
+
+fn default_keepalive_conns() -> usize {
+    32
 }
 
 impl Default for UpstreamPoolConfig {
@@ -896,6 +1015,7 @@ impl Default for UpstreamPoolConfig {
             retries: 1,
             connect_timeout_ms: 2_000,
             request_timeout_ms: 30_000,
+            keepalive_connections: default_keepalive_conns(),
         }
     }
 }

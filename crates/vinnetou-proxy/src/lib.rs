@@ -206,6 +206,8 @@ mod tests {
                 rewrites: Vec::new(),
                 headers: Vec::new(),
                 security: None,
+                cors: None,
+                cache_ttl_secs: None,
                 lua_script: None,
             }],
             ..VirtualHostConfig::default()
@@ -234,5 +236,76 @@ mod tests {
         assert_eq!(resp.body, b"fcgi-ok");
 
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_http1_keepalive_reuses_single_tcp_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_clone = Arc::clone(&accepts);
+
+        let backend = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                accepts_clone.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+                        if sock.write_all(resp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let pool_cfg = UpstreamPoolConfig {
+            name: "ka_api".into(),
+            keepalive_connections: 8,
+            servers: vec![BackendServerConfig {
+                address: addr.to_string(),
+                weight: 1,
+                enabled: true,
+            }],
+            ..UpstreamPoolConfig::default()
+        };
+        let registry = BalancerRegistry::new(&[pool_cfg]);
+        let hdrs = BTreeMap::new();
+        for _ in 0..5 {
+            let r = forward_http_request(
+                &registry,
+                "ka_api",
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                false,
+                "GET",
+                "/ping",
+                "app.local",
+                true,
+                &hdrs,
+                b"",
+            )
+            .await
+            .unwrap();
+            assert_eq!(r.status, 200);
+            assert_eq!(r.body, b"ok");
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        backend.abort();
     }
 }

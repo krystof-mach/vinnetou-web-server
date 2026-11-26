@@ -22,6 +22,7 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 arc-swap = { workspace = true }
+dashmap = { workspace = true }
 parking_lot = { workspace = true }
 matchit = { workspace = true }
 regex = { workspace = true }

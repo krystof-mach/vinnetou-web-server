@@ -72,6 +72,12 @@ sudo sysctl --system
    - Tune `header_read_timeout_secs` (default `5`) and `min_throughput_bps` (default `100`) globally or per vhost (`[vhosts.security.slowloris_protection]`); stalled or slow-trickle connections are terminated with `408 Request Timeout`.
 8. **PHP-FPM via FastCGI (`protocol = "fast_cgi"`)**:
    - Use `protocol = "fast_cgi"` on PHP-FPM upstream pools and `path = "*.php"` with `type = "fast_cgi"` routes (`index_script = "index.php"`). Healthchecks for FastCGI pools perform TCP socket checks rather than HTTP `/healthz` probes (see `examples/php-fpm-vinnetou.toml`).
+9. **In-Memory Static RAM Cache & Edge Micro-Cache (`[cache]`)**:
+   - Keep `cache.enabled = true`, `stat_ttl_ms = 500`, and `max_entries = 2048` to serve hot static assets and compressed encodings from zero-copy RAM without repeated disk I/O or compression. Enable `cache_ttl_secs` on read-heavy `[[vhosts.routes]]` with `proxy_microcache_enabled = true` for edge micro-caching (`X-Cache-Status: HIT|MISS|BYPASS`).
+10. **Upstream HTTP/1.1 Keep-Alive Pooling (`keepalive_connections`)**:
+    - Default `keepalive_connections = 32` per upstream pool reuses persistent backend sockets and avoids TCP handshake overhead; increase for high-concurrency microservices backends.
+11. **Trusted Proxy Real-IP, `try_files`, Declarative CORS, Maintenance Mode & `X-Request-ID`**:
+    - Set `server.trusted_proxies` (CIDR list) and `real_ip_header` (e.g. `"x-forwarded-for"` or `"cf-connecting-ip"`) so rate limits, WAF, auth allow/denylists, and access logs see verified client IPs. Use per-vhost `try_files`, `static_max_age_secs` / `immutable_assets`, `[vhosts.cors]`, and `[vhosts.maintenance]`; every response carries a correlation `X-Request-ID`.
 
 ---
 

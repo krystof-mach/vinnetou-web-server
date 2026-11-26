@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 //! High-speed Aho-Corasick + compiled Regex Web Application Firewall (`waf.mode = "off"|"detect"|"standard"|"strict"`).
 
-use crate::hardening::percent_decode_lossy;
+use crate::hardening::percent_decode_cow;
 use aho_corasick::AhoCorasick;
 use regex::RegexSet;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use vinnetou_config::{WafConfig, WafMode};
 
@@ -32,6 +33,7 @@ struct CategoryRules {
 
 /// Pre-compiled OWASP Top 10 inspection engine using Aho-Corasick pre-filtering and regex confirmation.
 pub struct WafEngine {
+    fast_any: AhoCorasick,
     sqli: CategoryRules,
     xss: CategoryRules,
     rce: CategoryRules,
@@ -48,22 +50,86 @@ impl Default for WafEngine {
 impl WafEngine {
     /// Compiles built-in OWASP SQLi, XSS, RCE, path injection, and scanner/bad-bot rule sets.
     pub fn new() -> Self {
+        let sqli_lits: &[&str] = &[
+            "union select",
+            "union all select",
+            "information_schema",
+            "waitfor delay",
+            "sleep(",
+            "benchmark(",
+            "pg_sleep(",
+            "' or '1'='1",
+            "\" or \"1\"=\"1",
+            "or 1=1",
+            "--;",
+        ];
+        let xss_lits: &[&str] = &[
+            "<script",
+            "</script>",
+            "javascript:",
+            "onerror=",
+            "onload=",
+            "onmouseover=",
+            "onfocus=",
+            "document.cookie",
+            "<iframe",
+            "<svg",
+        ];
+        let rce_lits: &[&str] = &[
+            "${jndi:",
+            "$(",
+            "`",
+            "/bin/sh",
+            "/bin/bash",
+            "cmd.exe",
+            "powershell",
+            "wget ",
+            "curl ",
+            ";cat ",
+            "|cat ",
+        ];
+        let path_lits: &[&str] = &[
+            "/etc/passwd",
+            "/etc/shadow",
+            "win.ini",
+            "boot.ini",
+            "php://filter",
+            "php://input",
+            "file://",
+            "expect://",
+        ];
+        let bot_lits: &[&str] = &[
+            "sqlmap",
+            "nikto",
+            "acunetix",
+            "nessus",
+            "masscan",
+            "dirbuster",
+            "gobuster",
+            "wpscan",
+            "zgrab",
+            "nuclei",
+        ];
+
+        let mut all_lits = Vec::with_capacity(
+            sqli_lits.len() + xss_lits.len() + rce_lits.len() + path_lits.len() + bot_lits.len(),
+        );
+        all_lits.extend_from_slice(sqli_lits);
+        all_lits.extend_from_slice(xss_lits);
+        all_lits.extend_from_slice(rce_lits);
+        all_lits.extend_from_slice(path_lits);
+        all_lits.extend_from_slice(bot_lits);
+
+        let fast_any = AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(&all_lits)
+            .expect("valid unified WAF Aho-Corasick literals");
+
         Self {
+            fast_any,
             sqli: build_category(
                 "sqli",
-                &[
-                    "union select",
-                    "union all select",
-                    "information_schema",
-                    "waitfor delay",
-                    "sleep(",
-                    "benchmark(",
-                    "pg_sleep(",
-                    "' or '1'='1",
-                    "\" or \"1\"=\"1",
-                    "or 1=1",
-                    "--;",
-                ],
+                sqli_lits,
                 &[
                     ("sqli_union_select", r"(?i)\bunion\s+(all\s+)?select\b"),
                     ("sqli_boolean_tautology", r#"(?i)('|%27|")\s*or\s+('?1'?='?1|true)"#),
@@ -74,18 +140,7 @@ impl WafEngine {
             ),
             xss: build_category(
                 "xss",
-                &[
-                    "<script",
-                    "</script>",
-                    "javascript:",
-                    "onerror=",
-                    "onload=",
-                    "onmouseover=",
-                    "onfocus=",
-                    "document.cookie",
-                    "<iframe",
-                    "<svg",
-                ],
+                xss_lits,
                 &[
                     ("xss_script_tag", r"(?i)<\s*/?\s*script\b"),
                     ("xss_event_handler", r"(?i)\bon(error|load|click|mouseover|focus|submit)\s*="),
@@ -96,19 +151,7 @@ impl WafEngine {
             ),
             rce: build_category(
                 "rce",
-                &[
-                    "${jndi:",
-                    "$(",
-                    "`",
-                    "/bin/sh",
-                    "/bin/bash",
-                    "cmd.exe",
-                    "powershell",
-                    "wget ",
-                    "curl ",
-                    ";cat ",
-                    "|cat ",
-                ],
+                rce_lits,
                 &[
                     ("rce_log4j_jndi", r"(?i)\$\{jndi:(ldap|ldaps|rmi|dns|iiop)://"),
                     ("rce_shell_binary", r"(?i)(/bin/(ba)?sh|cmd\.exe|powershell(\.exe)?)"),
@@ -118,16 +161,7 @@ impl WafEngine {
             ),
             path_injection: build_category(
                 "path_injection",
-                &[
-                    "/etc/passwd",
-                    "/etc/shadow",
-                    "win.ini",
-                    "boot.ini",
-                    "php://filter",
-                    "php://input",
-                    "file://",
-                    "expect://",
-                ],
+                path_lits,
                 &[
                     ("lfi_sensitive_file", r"(?i)(/etc/(passwd|shadow|hosts)|win\.ini|boot\.ini)"),
                     ("rfi_stream_wrapper", r"(?i)(php|file|expect|zip|phar)://"),
@@ -135,18 +169,7 @@ impl WafEngine {
             ),
             bad_bots: build_category(
                 "bad_bots",
-                &[
-                    "sqlmap",
-                    "nikto",
-                    "acunetix",
-                    "nessus",
-                    "masscan",
-                    "dirbuster",
-                    "gobuster",
-                    "wpscan",
-                    "zgrab",
-                    "nuclei",
-                ],
+                bot_lits,
                 &[
                     ("scanner_ua", r"(?i)\b(sqlmap|nikto|acunetix|nessus|masscan|dirbuster|gobuster|wpscan|zgrab|nuclei)\b"),
                 ],
@@ -165,23 +188,73 @@ impl WafEngine {
         if cfg.mode == WafMode::Off {
             return WafVerdict::Clean;
         }
+        let custom_set = if cfg.custom_patterns.is_empty() {
+            None
+        } else {
+            RegexSet::new(&cfg.custom_patterns).ok()
+        };
+        self.inspect_compiled(cfg, custom_set.as_ref(), uri, headers, body)
+    }
 
-        let decoded_uri = percent_decode_lossy(uri);
-        let decoded_uri_plus = decoded_uri.replace('+', " ");
-        let inspect_len = body.len().min(cfg.inspect_body_bytes);
-        let body_str = percent_decode_lossy(&String::from_utf8_lossy(&body[..inspect_len]));
-
-        let mut header_blob = String::new();
-        for (k, v) in headers {
-            header_blob.push_str(k);
-            header_blob.push(':');
-            header_blob.push_str(v);
-            header_blob.push('\n');
+    /// High-speed compiled WAF inspection avoiding per-request regex compilation
+    /// and using a single unified Aho-Corasick scan on clean traffic.
+    pub fn inspect_compiled(
+        &self,
+        cfg: &WafConfig,
+        custom_set: Option<&RegexSet>,
+        uri: &str,
+        headers: &BTreeMap<String, String>,
+        body: &[u8],
+    ) -> WafVerdict {
+        if cfg.mode == WafMode::Off {
+            return WafVerdict::Clean;
         }
 
-        let haystack = format!("{uri}\n{decoded_uri}\n{decoded_uri_plus}\n{header_blob}\n{body_str}");
+        let decoded_uri = percent_decode_cow(uri);
+        let has_plus = decoded_uri.as_bytes().contains(&b'+');
+        let inspect_len = body.len().min(cfg.inspect_body_bytes);
 
-        let checks: Vec<(bool, &CategoryRules)> = vec![
+        let hdr_est: usize = headers.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+        let mut cap = uri.len() + hdr_est + inspect_len + 8;
+        if decoded_uri.as_ref() != uri {
+            cap += decoded_uri.len() + 1;
+        }
+        if has_plus {
+            cap += decoded_uri.len() + 1;
+        }
+
+        let mut haystack = String::with_capacity(cap);
+        haystack.push_str(uri);
+        if decoded_uri.as_ref() != uri {
+            haystack.push('\n');
+            haystack.push_str(&decoded_uri);
+        }
+        if has_plus {
+            haystack.push('\n');
+            for ch in decoded_uri.chars() {
+                haystack.push(if ch == '+' { ' ' } else { ch });
+            }
+        }
+        for (k, v) in headers {
+            haystack.push('\n');
+            haystack.push_str(k);
+            haystack.push(':');
+            haystack.push_str(v);
+        }
+        if inspect_len > 0 {
+            haystack.push('\n');
+            let body_lossy: Cow<'_, str> = String::from_utf8_lossy(&body[..inspect_len]);
+            let body_decoded = percent_decode_cow(&body_lossy);
+            haystack.push_str(&body_decoded);
+        }
+
+        // Single-pass SIMD/DFA fast path: clean requests with no custom patterns return immediately.
+        if cfg.mode == WafMode::Standard && custom_set.is_none() && !self.fast_any.is_match(&haystack)
+        {
+            return WafVerdict::Clean;
+        }
+
+        let checks: [(bool, &CategoryRules); 5] = [
             (cfg.sqli, &self.sqli),
             (cfg.xss, &self.xss),
             (cfg.rce, &self.rce),
@@ -198,16 +271,19 @@ impl WafEngine {
             }
         }
 
-        if !cfg.custom_patterns.is_empty() {
-            if let Ok(custom_set) = RegexSet::new(&cfg.custom_patterns) {
-                if let Some(idx) = custom_set.matches(&haystack).iter().next() {
-                    return Self::format_verdict(
-                        cfg.mode,
-                        "custom",
-                        &format!("custom_pattern_{idx}"),
-                        cfg.custom_patterns[idx].clone(),
-                    );
-                }
+        if let Some(set) = custom_set {
+            if let Some(idx) = set.matches(&haystack).iter().next() {
+                let pat = cfg
+                    .custom_patterns
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("custom_{idx}"));
+                return Self::format_verdict(
+                    cfg.mode,
+                    "custom",
+                    &format!("custom_pattern_{idx}"),
+                    pat,
+                );
             }
         }
 

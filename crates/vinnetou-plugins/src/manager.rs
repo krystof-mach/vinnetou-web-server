@@ -269,6 +269,12 @@ impl PluginManager {
             .collect()
     }
 
+    /// Returns true if at least one plugin is currently enabled.
+    #[inline]
+    pub fn has_enabled_plugins(&self) -> bool {
+        self.plugins.load().iter().any(|p| p.enabled)
+    }
+
     /// Returns `(plugin_id, settings_schema)` pairs for dynamic injection into `vinnetou-config` & `vinnetou-ui`.
     pub fn plugin_schemas(&self) -> Vec<(String, Value)> {
         self.plugins

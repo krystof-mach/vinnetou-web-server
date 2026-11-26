@@ -4,6 +4,7 @@
 //! dotfile protection, and security header injection / server banner masking.
 
 use glob::Pattern;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::time::Duration;
 use vinnetou_config::{
@@ -106,7 +107,11 @@ pub fn evaluate_path_traversal(cfg: &PathTraversalConfig, raw_path: &str) -> Har
         return HardeningDecision::Allow;
     }
 
-    if cfg.block_null_bytes && (raw_path.contains('\0') || raw_path.to_ascii_lowercase().contains("%00")) {
+    if cfg.block_null_bytes
+        && (raw_path.contains('\0')
+            || (raw_path.as_bytes().contains(&b'%')
+                && raw_path.as_bytes().windows(3).any(|w| w == b"%00")))
+    {
         return HardeningDecision::Block {
             status: 400,
             rule: "path_traversal.null_byte".into(),
@@ -123,9 +128,9 @@ pub fn evaluate_path_traversal(cfg: &PathTraversalConfig, raw_path: &str) -> Har
         };
     }
 
-    if cfg.block_encoded_traversal {
-        let decoded_once = percent_decode_lossy(path_only);
-        let decoded_twice = percent_decode_lossy(&decoded_once);
+    if cfg.block_encoded_traversal && path_only.as_bytes().contains(&b'%') {
+        let decoded_once = percent_decode_cow(path_only);
+        let decoded_twice = percent_decode_cow(&decoded_once);
         if has_traversal_segment(&decoded_once) || has_traversal_segment(&decoded_twice) {
             return HardeningDecision::Block {
                 status: 403,
@@ -138,16 +143,29 @@ pub fn evaluate_path_traversal(cfg: &PathTraversalConfig, raw_path: &str) -> Har
     HardeningDecision::Allow
 }
 
+#[inline]
 fn has_traversal_segment(path: &str) -> bool {
-    let normalized = path.replace('\\', "/");
-    normalized.split('/').any(|seg| seg == "..")
+    if !path.contains("..") {
+        return false;
+    }
+    if path.contains('\\') {
+        let normalized = path.replace('\\', "/");
+        normalized.split('/').any(|seg| seg == "..")
+    } else {
+        path.split('/').any(|seg| seg == "..")
+    }
 }
 
-/// Percent-decodes ASCII `%XX` sequences for security inspection and path canonicalization.
-pub fn percent_decode_lossy(input: &str) -> String {
+/// Percent-decodes ASCII `%XX` sequences, borrowing `input` with zero allocation when no `%` is present.
+#[inline]
+pub fn percent_decode_cow(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
+    let Some(first_pct) = bytes.iter().position(|&b| b == b'%') else {
+        return Cow::Borrowed(input);
+    };
     let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
+    out.extend_from_slice(&bytes[..first_pct]);
+    let mut i = first_pct;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
             if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
@@ -159,7 +177,12 @@ pub fn percent_decode_lossy(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Percent-decodes ASCII `%XX` sequences for security inspection and path canonicalization.
+pub fn percent_decode_lossy(input: &str) -> String {
+    percent_decode_cow(input).into_owned()
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -171,47 +194,90 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Pre-compiled glob matchers for dotfile protection (zero `Pattern::new` per request).
+#[derive(Debug, Clone)]
+pub struct CompiledDotfileRules {
+    pub enabled: bool,
+    pub allow: Vec<Pattern>,
+    pub blocked: Vec<(String, Pattern)>,
+}
+
+impl CompiledDotfileRules {
+    pub fn compile(cfg: &DotfileConfig) -> Self {
+        let allow = cfg
+            .allow_patterns
+            .iter()
+            .filter_map(|p| Pattern::new(p).ok())
+            .collect();
+        let blocked = cfg
+            .blocked_patterns
+            .iter()
+            .filter_map(|p| {
+                Pattern::new(&p.to_ascii_lowercase())
+                    .ok()
+                    .map(|pat| (p.clone(), pat))
+            })
+            .collect();
+        Self {
+            enabled: cfg.enabled,
+            allow,
+            blocked,
+        }
+    }
+}
+
+/// Evaluates pre-compiled dotfile rules with minimal allocations.
+pub fn evaluate_dotfile_compiled(rules: &CompiledDotfileRules, path: &str) -> HardeningDecision {
+    if !rules.enabled {
+        return HardeningDecision::Allow;
+    }
+
+    let path_only = path.split('?').next().unwrap_or(path);
+    let decoded = percent_decode_cow(path_only);
+    let trimmed = decoded.trim_start_matches('/');
+
+    for pat in &rules.allow {
+        if pat.matches(trimmed) {
+            return HardeningDecision::Allow;
+        }
+    }
+
+    let lower: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+
+    for (pat_str, pat) in &rules.blocked {
+        if pat.matches(&lower) {
+            return HardeningDecision::Block {
+                status: 403,
+                rule: format!("dotfile_protection:{pat_str}"),
+                reason: format!("Access to protected file matching '{pat_str}' is forbidden"),
+            };
+        }
+        for seg in lower.split('/').filter(|s| !s.is_empty()) {
+            if pat.matches(seg) {
+                return HardeningDecision::Block {
+                    status: 403,
+                    rule: format!("dotfile_protection:{pat_str}"),
+                    reason: format!("Access to protected segment '{seg}' is forbidden"),
+                };
+            }
+        }
+    }
+
+    HardeningDecision::Allow
+}
+
 /// Blocks hidden/sensitive dotfiles (`.git`, `.env`, `.htaccess`, `.vinnetou.toml`, `.bak`, `.swp`)
 /// while respecting explicit `allow_patterns` such as `.well-known/*`.
 pub fn evaluate_dotfile_protection(cfg: &DotfileConfig, path: &str) -> HardeningDecision {
     if !cfg.enabled {
         return HardeningDecision::Allow;
     }
-
-    let decoded = percent_decode_lossy(path.split('?').next().unwrap_or(path));
-    let trimmed = decoded.trim_start_matches('/');
-
-    for allow in &cfg.allow_patterns {
-        if let Ok(pat) = Pattern::new(allow) {
-            if pat.matches(trimmed) {
-                return HardeningDecision::Allow;
-            }
-        }
-    }
-
-    let segments: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
-    for pat_str in &cfg.blocked_patterns {
-        if let Ok(pat) = Pattern::new(&pat_str.to_ascii_lowercase()) {
-            if pat.matches(&trimmed.to_ascii_lowercase()) {
-                return HardeningDecision::Block {
-                    status: 403,
-                    rule: format!("dotfile_protection:{pat_str}"),
-                    reason: format!("Access to protected file matching '{pat_str}' is forbidden"),
-                };
-            }
-            for seg in &segments {
-                if pat.matches(&seg.to_ascii_lowercase()) {
-                    return HardeningDecision::Block {
-                        status: 403,
-                        rule: format!("dotfile_protection:{pat_str}"),
-                        reason: format!("Access to protected segment '{seg}' is forbidden"),
-                    };
-                }
-            }
-        }
-    }
-
-    HardeningDecision::Allow
+    let compiled = CompiledDotfileRules::compile(cfg);
+    evaluate_dotfile_compiled(&compiled, path)
 }
 
 /// Applies individually toggleable security headers and masks the `Server` banner.

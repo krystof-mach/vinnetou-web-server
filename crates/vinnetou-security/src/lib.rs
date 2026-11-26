@@ -8,22 +8,72 @@ pub mod rate_limit;
 pub mod waf;
 
 pub use auth::{
-    evaluate_forward_auth, evaluate_sync_auth, mint_jwt_hs256, parse_client_ip, verify_jwt_hs256,
-    AuthDecision, IpCidr,
+    evaluate_forward_auth, evaluate_sync_auth, evaluate_sync_auth_compiled, mint_jwt_hs256,
+    parse_client_ip, resolve_real_client_ip, verify_jwt_hs256, AuthDecision, IpCidr,
 };
 pub use hardening::{
-    apply_security_headers, evaluate_dotfile_protection, evaluate_path_traversal,
-    evaluate_size_limits, evaluate_slowloris, percent_decode_lossy, HardeningDecision,
+    apply_security_headers, evaluate_dotfile_compiled, evaluate_dotfile_protection,
+    evaluate_path_traversal, evaluate_size_limits, evaluate_slowloris, percent_decode_cow,
+    percent_decode_lossy, CompiledDotfileRules, HardeningDecision,
 };
 pub use rate_limit::{ConnectionPermit, GcraRateLimiter, RateLimitDecision};
 pub use waf::{WafEngine, WafVerdict};
 
 use chrono::Utc;
+use regex::RegexSet;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 use vinnetou_config::SecuritySection;
 use vinnetou_core::{SecurityBlockEvent, TelemetryRegistry};
+
+/// Pre-compiled `SecuritySection` eliminating per-request glob, regex, and CIDR compilation.
+#[derive(Clone)]
+pub struct CompiledSecurityPolicy {
+    pub config: SecuritySection,
+    pub dotfile: CompiledDotfileRules,
+    pub rate_exempt: Vec<IpCidr>,
+    pub auth_allow: Vec<IpCidr>,
+    pub auth_deny: Vec<IpCidr>,
+    pub waf_custom: Option<RegexSet>,
+}
+
+impl CompiledSecurityPolicy {
+    pub fn compile(config: SecuritySection) -> Self {
+        let dotfile = CompiledDotfileRules::compile(&config.dotfile_protection);
+        let rate_exempt = config
+            .rate_limiting
+            .exempt_cidrs
+            .iter()
+            .filter_map(|s| IpCidr::parse(s).ok())
+            .collect();
+        let auth_allow = config
+            .auth
+            .ip_allowlist
+            .iter()
+            .filter_map(|s| IpCidr::parse(s).ok())
+            .collect();
+        let auth_deny = config
+            .auth
+            .ip_denylist
+            .iter()
+            .filter_map(|s| IpCidr::parse(s).ok())
+            .collect();
+        let waf_custom = if config.waf.custom_patterns.is_empty() {
+            None
+        } else {
+            RegexSet::new(&config.waf.custom_patterns).ok()
+        };
+        Self {
+            config,
+            dotfile,
+            rate_exempt,
+            auth_allow,
+            auth_deny,
+            waf_custom,
+        }
+    }
+}
 
 /// Outcome of passing a request through the full `SecurityShield` pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,11 +110,11 @@ impl SecurityShield {
         &self.rate_limiter
     }
 
-    /// Evaluates every security policy layer for an incoming HTTP request.
+    /// Evaluates every security policy layer using pre-compiled rules, CIDRs, and patterns.
     #[allow(clippy::too_many_arguments)]
-    pub async fn inspect_request(
+    pub async fn inspect_request_compiled(
         &self,
-        cfg: &SecuritySection,
+        policy: &CompiledSecurityPolicy,
         client_ip: IpAddr,
         host: &str,
         method: &str,
@@ -73,6 +123,8 @@ impl SecurityShield {
         headers: &BTreeMap<String, String>,
         body: &[u8],
     ) -> ShieldOutcome {
+        let cfg = &policy.config;
+
         // 1. Size limits
         if let HardeningDecision::Block {
             status,
@@ -105,12 +157,12 @@ impl SecurityShield {
             };
         }
 
-        // 3. Dotfile protection
+        // 3. Dotfile protection (pre-compiled globs)
         if let HardeningDecision::Block {
             status,
             rule,
             reason,
-        } = evaluate_dotfile_protection(&cfg.dotfile_protection, uri)
+        } = evaluate_dotfile_compiled(&policy.dotfile, uri)
         {
             self.record_block(client_ip, host, uri, &rule, "hardening", status, "block");
             return ShieldOutcome::Reject {
@@ -121,9 +173,12 @@ impl SecurityShield {
             };
         }
 
-        // 4. GCRA Rate Limiting
+        // 4. GCRA Rate Limiting (pre-compiled exempt CIDRs)
         let mut rate_headers = BTreeMap::new();
-        match self.rate_limiter.check_request(client_ip, &cfg.rate_limiting) {
+        match self
+            .rate_limiter
+            .check_request_compiled(client_ip, &cfg.rate_limiting, &policy.rate_exempt)
+        {
             RateLimitDecision::Allowed {
                 limit,
                 remaining,
@@ -159,8 +214,11 @@ impl SecurityShield {
             }
         }
 
-        // 5. WAF Inspection
-        match self.waf.inspect(&cfg.waf, uri, headers, body) {
+        // 5. WAF Inspection (single-pass Aho-Corasick + pre-compiled custom regexes)
+        match self
+            .waf
+            .inspect_compiled(&cfg.waf, policy.waf_custom.as_ref(), uri, headers, body)
+        {
             WafVerdict::Clean => {}
             WafVerdict::Detected {
                 category,
@@ -193,33 +251,40 @@ impl SecurityShield {
             }
         }
 
-        // 6. Auth & CIDR lists
-        let now_unix = Utc::now().timestamp();
+        // 6. Auth & CIDR lists (pre-compiled CIDRs; skip Utc::now() if auth disabled)
         let mut auth_headers = BTreeMap::new();
-        match evaluate_sync_auth(&cfg.auth, client_ip, headers, now_unix) {
-            AuthDecision::Allow { injected_headers } => {
-                auth_headers.extend(injected_headers);
-            }
-            AuthDecision::Deny {
-                status,
-                www_authenticate,
-                reason,
-            } => {
-                let mut hdrs = BTreeMap::new();
-                if let Some(val) = www_authenticate {
-                    hdrs.insert("www-authenticate".into(), val);
-                }
-                self.record_block(client_ip, host, uri, "auth", "auth", status, "deny");
-                return ShieldOutcome::Reject {
-                    status,
-                    headers: hdrs,
-                    reason,
-                    rule: "security.auth".into(),
-                };
-            }
-        }
-
         if cfg.auth.enabled {
+            let now_unix = Utc::now().timestamp();
+            match evaluate_sync_auth_compiled(
+                &cfg.auth,
+                &policy.auth_allow,
+                &policy.auth_deny,
+                client_ip,
+                headers,
+                now_unix,
+            ) {
+                AuthDecision::Allow { injected_headers } => {
+                    auth_headers.extend(injected_headers);
+                }
+                AuthDecision::Deny {
+                    status,
+                    www_authenticate,
+                    reason,
+                } => {
+                    let mut hdrs = BTreeMap::new();
+                    if let Some(val) = www_authenticate {
+                        hdrs.insert("www-authenticate".into(), val);
+                    }
+                    self.record_block(client_ip, host, uri, "auth", "auth", status, "deny");
+                    return ShieldOutcome::Reject {
+                        status,
+                        headers: hdrs,
+                        reason,
+                        rule: "security.auth".into(),
+                    };
+                }
+            }
+
             if let Some(ref fwd) = cfg.auth.forward_auth {
                 match evaluate_forward_auth(fwd, client_ip, method, uri, headers).await {
                     AuthDecision::Allow { injected_headers } => {
@@ -258,6 +323,33 @@ impl SecurityShield {
             rate_headers,
             auth_headers,
         }
+    }
+
+    /// Evaluates every security policy layer for an incoming HTTP request.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn inspect_request(
+        &self,
+        cfg: &SecuritySection,
+        client_ip: IpAddr,
+        host: &str,
+        method: &str,
+        uri: &str,
+        header_bytes: usize,
+        headers: &BTreeMap<String, String>,
+        body: &[u8],
+    ) -> ShieldOutcome {
+        let policy = CompiledSecurityPolicy::compile(cfg.clone());
+        self.inspect_request_compiled(
+            &policy,
+            client_ip,
+            host,
+            method,
+            uri,
+            header_bytes,
+            headers,
+            body,
+        )
+        .await
     }
 
     /// Injects configured response security headers & server banner masking.

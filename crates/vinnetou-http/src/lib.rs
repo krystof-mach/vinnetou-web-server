@@ -2,12 +2,14 @@
 //! Vinnetou High-Speed Radix Router, Static File Engine, Compression,
 //! Zero-Disk-IO Directory Override Cache, and Multi-Protocol Server.
 
+pub mod cache;
 pub mod compression;
 pub mod htaccess_cache;
 pub mod router;
 pub mod server;
 pub mod static_files;
 
+pub use cache::{CachedDynamicResponse, CachedStaticAsset, EdgeMicroCache, StaticAssetCache};
 pub use compression::{
     compress_bytes, decompress_zstd, encode_zstd_raw_frame, negotiate_encoding, ContentEncoding,
 };
@@ -16,8 +18,13 @@ pub use router::{
     apply_header_rules, apply_rewrites, compile_rewrites, CompiledRewrite, CompiledVhost,
     RouteMatch, RouterTable,
 };
-pub use server::{loopback_ip, AccessLogEntry, HttpServerResponse, VinnetouRuntimeState, VinnetouServer};
-pub use static_files::{safe_resolve_path, serve_static_path, StaticResponse};
+pub use server::{
+    loopback_ip, AccessLogEntry, BytesHttpServerResponse, HttpServerResponse, VinnetouRuntimeState,
+    VinnetouServer,
+};
+pub use static_files::{
+    safe_resolve_path, serve_static_fast, serve_static_path, FastStaticResponse, StaticResponse,
+};
 
 #[cfg(test)]
 mod tests {
@@ -144,6 +151,8 @@ mod tests {
                 rewrites: Vec::new(),
                 headers: Vec::new(),
                 security: None,
+                cors: None,
+                cache_ttl_secs: None,
                 lua_script: None,
             }],
             ..VirtualHostConfig::default()
@@ -735,6 +744,8 @@ mod tests {
                 rewrites: Vec::new(),
                 headers: Vec::new(),
                 security: None,
+                cors: None,
+                cache_ttl_secs: None,
                 lua_script: None,
             }],
             ..VirtualHostConfig::default()
@@ -925,5 +936,230 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn pro_hosting_features_try_files_microcache_realip_cors_maintenance_and_cache() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use vinnetou_config::{
+            BackendServerConfig, CorsConfig, HealthCheckConfig, MaintenanceConfig,
+            UpstreamPoolConfig,
+        };
+
+        let dir = tempdir().unwrap();
+        let spa_dir = dir.path().join("spa");
+        std::fs::create_dir_all(spa_dir.join("assets")).unwrap();
+        std::fs::write(spa_dir.join("index.html"), "SPA_SHELL").unwrap();
+        std::fs::write(spa_dir.join("assets").join("app.js"), "console.log('v1');").unwrap();
+        // Large file (> max_file_bytes) for seek-based Range test
+        let big_bytes: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        std::fs::write(spa_dir.join("big.bin"), &big_bytes).unwrap();
+
+        // Mock HTTP upstream counting requests for Edge Micro-Cache verification
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&upstream_hits);
+        let mock_up = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream_listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hits_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        let c = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                        let req_txt = String::from_utf8_lossy(&buf[..n]);
+                        let has_req_id = req_txt.to_ascii_lowercase().contains("x-request-id:");
+                        let body = format!("{{\"hit\":{c},\"req_id\":{has_req_id}}}");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let p_http = alloc_free_port();
+        let mut cfg = make_base_test_config(dir.path(), p_http, None);
+        cfg.cache.max_file_bytes = 512; // big.bin (1024 B) bypasses RAM cache and exercises seek Range
+        cfg.server.trusted_proxies = vec!["127.0.0.1/32".into()];
+        cfg.server.real_ip_header = "x-forwarded-for".into();
+        cfg.security.auth.enabled = true;
+        cfg.security.auth.ip_denylist = vec!["203.0.113.99/32".into()];
+        cfg.upstreams = vec![UpstreamPoolConfig {
+            name: "api_pool".into(),
+            servers: vec![BackendServerConfig {
+                address: upstream_addr.to_string(),
+                weight: 1,
+                enabled: true,
+            }],
+            health_check: HealthCheckConfig {
+                enabled: false,
+                ..HealthCheckConfig::default()
+            },
+            ..UpstreamPoolConfig::default()
+        }];
+        cfg.vhosts = vec![
+            VirtualHostConfig {
+                id: "spa".into(),
+                domains: vec!["spa.local".into()],
+                ports: vec![p_http],
+                root_dir: Some(spa_dir.to_string_lossy().into_owned()),
+                try_files: vec!["$uri".into(), "$uri/".into(), "/index.html".into()],
+                static_max_age_secs: Some(3600),
+                immutable_assets: true,
+                cors: Some(CorsConfig {
+                    enabled: true,
+                    allow_origins: vec!["https://client.example".into()],
+                    expose_headers: vec!["X-Request-ID".into()],
+                    ..CorsConfig::default()
+                }),
+                routes: vec![RouteConfig {
+                    path: "/api/{*rest}".into(),
+                    methods: Vec::new(),
+                    handler: RouteHandlerConfig::Proxy {
+                        upstream: "api_pool".into(),
+                        strip_prefix: None,
+                        preserve_host: true,
+                        websocket: false,
+                    },
+                    rewrites: Vec::new(),
+                    headers: Vec::new(),
+                    security: None,
+                    cors: None,
+                    cache_ttl_secs: Some(30),
+                    lua_script: None,
+                }],
+                ..VirtualHostConfig::default()
+            },
+            VirtualHostConfig {
+                id: "maint".into(),
+                domains: vec!["maint.local".into()],
+                ports: vec![p_http],
+                root_dir: Some(spa_dir.to_string_lossy().into_owned()),
+                maintenance: Some(MaintenanceConfig {
+                    enabled: true,
+                    status: 503,
+                    retry_after_secs: 120,
+                    message: Some("Scheduled upgrade".into()),
+                    allow_ips: vec!["198.51.100.10/32".into()],
+                }),
+                ..VirtualHostConfig::default()
+            },
+        ];
+
+        let (server, _telemetry, shutdown_tx, handle) = spawn_test_server(cfg);
+        wait_for_port(p_http).await;
+
+        // 1. try_files: SPA deep route serves /index.html; existing asset serves exact JS + Cache-Control + X-Request-ID
+        let r_spa = send_http_raw(
+            p_http,
+            b"GET /dashboard/users/42 HTTP/1.1\r\nHost: spa.local\r\nOrigin: https://client.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let r_spa_l = r_spa.to_ascii_lowercase();
+        assert!(r_spa.starts_with("HTTP/1.1 200") && r_spa.ends_with("SPA_SHELL"), "{r_spa}");
+        assert!(r_spa_l.contains("cache-control: public, max-age=3600, immutable"));
+        assert!(r_spa_l.contains("access-control-allow-origin: https://client.example"));
+        assert!(r_spa_l.contains("x-request-id: vnt-"));
+
+        let r_js = send_http_raw(
+            p_http,
+            b"GET /assets/app.js HTTP/1.1\r\nHost: spa.local\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_js.starts_with("HTTP/1.1 200") && r_js.ends_with("console.log('v1');"));
+        assert!(!server.static_cache.is_empty());
+
+        // 2. Large uncached file seek-based 206 Range
+        let r_range = send_http_raw(
+            p_http,
+            b"GET /big.bin HTTP/1.1\r\nHost: spa.local\r\nRange: bytes=10-19\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_range.starts_with("HTTP/1.1 206"), "{r_range}");
+        assert!(r_range.to_ascii_lowercase().contains("content-range: bytes 10-19/1024"));
+
+        // 3. CORS preflight OPTIONS
+        let r_cors = send_http_raw(
+            p_http,
+            b"OPTIONS /api/items HTTP/1.1\r\nHost: spa.local\r\nOrigin: https://client.example\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let r_cors_l = r_cors.to_ascii_lowercase();
+        assert!(r_cors.starts_with("HTTP/1.1 204"), "{r_cors}");
+        assert!(r_cors_l.contains("access-control-allow-origin: https://client.example"));
+        assert!(r_cors_l.contains("access-control-allow-methods:"));
+
+        // 4. Edge Micro-Cache: 1st request MISS (upstream hit #1), 2nd request HIT (upstream still 1), Authorization -> BYPASS (hit #2)
+        let r_miss = send_http_raw(
+            p_http,
+            b"GET /api/data HTTP/1.1\r\nHost: spa.local\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_miss.starts_with("HTTP/1.1 200"), "{r_miss}");
+        assert!(r_miss.to_ascii_lowercase().contains("x-cache-status: miss"), "{r_miss}");
+        assert!(r_miss.contains("\"hit\":1,\"req_id\":true"), "{r_miss}");
+
+        let r_hit = send_http_raw(
+            p_http,
+            b"GET /api/data HTTP/1.1\r\nHost: spa.local\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_hit.starts_with("HTTP/1.1 200"), "{r_hit}");
+        assert!(r_hit.to_ascii_lowercase().contains("x-cache-status: hit"), "{r_hit}");
+        assert!(r_hit.contains("\"hit\":1"), "{r_hit}");
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        let r_bypass = send_http_raw(
+            p_http,
+            b"GET /api/data HTTP/1.1\r\nHost: spa.local\r\nAuthorization: Bearer tok\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_bypass.to_ascii_lowercase().contains("x-cache-status: bypass"), "{r_bypass}");
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 2);
+
+        // 5. Trusted proxy real-IP extraction triggers ip_denylist for forwarded client IP
+        let r_realip_deny = send_http_raw(
+            p_http,
+            b"GET / HTTP/1.1\r\nHost: spa.local\r\nX-Forwarded-For: 203.0.113.99, 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_realip_deny.starts_with("HTTP/1.1 403"), "{r_realip_deny}");
+
+        // 6. Maintenance mode: normal IP -> 503 + Retry-After; allow_ips via trusted XFF -> 200
+        let r_maint = send_http_raw(
+            p_http,
+            b"GET / HTTP/1.1\r\nHost: maint.local\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_maint.starts_with("HTTP/1.1 503"), "{r_maint}");
+        assert!(r_maint.to_ascii_lowercase().contains("retry-after: 120"));
+        assert!(r_maint.ends_with("Scheduled upgrade"));
+
+        let r_maint_allow = send_http_raw(
+            p_http,
+            b"GET / HTTP/1.1\r\nHost: maint.local\r\nX-Forwarded-For: 198.51.100.10\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_maint_allow.starts_with("HTTP/1.1 200"), "{r_maint_allow}");
+
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+        mock_up.abort();
     }
 }

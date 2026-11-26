@@ -19,6 +19,8 @@ fn bench_router_and_security(c: &mut Criterion) {
             rewrites: Vec::new(),
             headers: Vec::new(),
             security: None,
+            cors: None,
+            cache_ttl_secs: None,
             lua_script: None,
         });
     }

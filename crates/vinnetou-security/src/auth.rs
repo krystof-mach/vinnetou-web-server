@@ -134,34 +134,51 @@ pub fn evaluate_sync_auth(
             injected_headers: BTreeMap::new(),
         };
     }
+    let allow: Vec<IpCidr> = cfg
+        .ip_allowlist
+        .iter()
+        .filter_map(|s| IpCidr::parse(s).ok())
+        .collect();
+    let deny: Vec<IpCidr> = cfg
+        .ip_denylist
+        .iter()
+        .filter_map(|s| IpCidr::parse(s).ok())
+        .collect();
+    evaluate_sync_auth_compiled(cfg, &allow, &deny, client_ip, headers, now_unix)
+}
+
+/// Pre-compiled variant of `evaluate_sync_auth` avoiding repeated CIDR parsing on the hot path.
+pub fn evaluate_sync_auth_compiled(
+    cfg: &AuthConfig,
+    allow_cidrs: &[IpCidr],
+    deny_cidrs: &[IpCidr],
+    client_ip: IpAddr,
+    headers: &BTreeMap<String, String>,
+    now_unix: i64,
+) -> AuthDecision {
+    if !cfg.enabled {
+        return AuthDecision::Allow {
+            injected_headers: BTreeMap::new(),
+        };
+    }
 
     // 1. Explicit IP denylist always wins
-    for deny in &cfg.ip_denylist {
-        if let Ok(cidr) = IpCidr::parse(deny) {
-            if cidr.contains(client_ip) {
-                return AuthDecision::Deny {
-                    status: 403,
-                    www_authenticate: None,
-                    reason: format!("Client IP {client_ip} matched ip_denylist '{deny}'"),
-                };
-            }
-        }
+    if let Some(matched) = deny_cidrs.iter().find(|c| c.contains(client_ip)) {
+        let _ = matched;
+        return AuthDecision::Deny {
+            status: 403,
+            www_authenticate: None,
+            reason: format!("Client IP {client_ip} matched ip_denylist"),
+        };
     }
 
     // 2. Non-empty IP allowlist restricts to listed CIDRs
-    if !cfg.ip_allowlist.is_empty() {
-        let allowed = cfg
-            .ip_allowlist
-            .iter()
-            .filter_map(|s| IpCidr::parse(s).ok())
-            .any(|cidr| cidr.contains(client_ip));
-        if !allowed {
-            return AuthDecision::Deny {
-                status: 403,
-                www_authenticate: None,
-                reason: format!("Client IP {client_ip} is not in ip_allowlist"),
-            };
-        }
+    if !allow_cidrs.is_empty() && !allow_cidrs.iter().any(|cidr| cidr.contains(client_ip)) {
+        return AuthDecision::Deny {
+            status: 403,
+            www_authenticate: None,
+            reason: format!("Client IP {client_ip} is not in ip_allowlist"),
+        };
     }
 
     let auth_header = headers
@@ -447,4 +464,40 @@ pub fn mint_jwt_hs256(secret: &str, claims_json: &serde_json::Value) -> String {
 pub fn parse_client_ip(raw: &str) -> IpAddr {
     raw.parse::<IpAddr>()
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+/// Resolves the true client IP behind trusted reverse proxies / CDNs (Cloudflare, Traefik, Nginx).
+/// Only trusts `real_ip_header` when `peer_ip` matches `trusted_proxies`.
+pub fn resolve_real_client_ip(
+    peer_ip: IpAddr,
+    trusted_proxies: &[IpCidr],
+    real_ip_header: &str,
+    headers: &BTreeMap<String, String>,
+) -> IpAddr {
+    if trusted_proxies.is_empty() || !trusted_proxies.iter().any(|c| c.contains(peer_ip)) {
+        return peer_ip;
+    }
+
+    let hdr_val = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(real_ip_header))
+        .map(|(_, v)| v.as_str());
+    let Some(raw) = hdr_val else {
+        return peer_ip;
+    };
+
+    if real_ip_header.eq_ignore_ascii_case("x-forwarded-for") {
+        let mut last_valid = None;
+        for part in raw.split(',').rev() {
+            if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                last_valid = Some(ip);
+                if !trusted_proxies.iter().any(|c| c.contains(ip)) {
+                    return ip;
+                }
+            }
+        }
+        last_valid.unwrap_or(peer_ip)
+    } else {
+        raw.trim().parse::<IpAddr>().unwrap_or(peer_ip)
+    }
 }

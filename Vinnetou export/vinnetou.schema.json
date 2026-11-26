@@ -253,6 +253,38 @@
       ],
       "type": "object"
     },
+    "CacheSection": {
+      "description": "High-speed in-memory static asset cache & edge dynamic micro-cache settings.",
+      "properties": {
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "max_entries": {
+          "default": 2048,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_file_bytes": {
+          "default": 524288,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "proxy_microcache_enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "stat_ttl_ms": {
+          "default": 500,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "CircuitBreakerConfig": {
       "description": "Circuit breaker thresholds.",
       "properties": {
@@ -313,6 +345,69 @@
         "zstd": {
           "default": true,
           "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "CorsConfig": {
+      "description": "Declarative Cross-Origin Resource Sharing (CORS) policy.",
+      "properties": {
+        "allow_credentials": {
+          "default": false,
+          "type": "boolean"
+        },
+        "allow_headers": {
+          "default": [
+            "Content-Type",
+            "Authorization",
+            "X-Requested-With",
+            "X-Request-ID"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "allow_methods": {
+          "default": [
+            "GET",
+            "HEAD",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE",
+            "OPTIONS"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "allow_origins": {
+          "default": [
+            "*"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "default": true,
+          "type": "boolean"
+        },
+        "expose_headers": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_age_secs": {
+          "default": 86400,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
         }
       },
       "type": "object"
@@ -643,6 +738,42 @@
       },
       "type": "object"
     },
+    "MaintenanceConfig": {
+      "description": "Instant per-VHost maintenance mode (`503 Service Unavailable` + `Retry-After`) with CIDR allowlist.",
+      "properties": {
+        "allow_ips": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "message": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retry_after_secs": {
+          "default": 60,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "status": {
+          "default": 503,
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "ObservabilitySection": {
       "description": "Observability, logging, Prometheus, and OpenTelemetry configuration.",
       "properties": {
@@ -863,6 +994,26 @@
     "RouteConfig": {
       "description": "Radix-router route rule inside a Virtual Host.",
       "properties": {
+        "cache_ttl_secs": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cors": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CorsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "handler": {
           "$ref": "#/definitions/RouteHandlerConfig"
         },
@@ -931,6 +1082,13 @@
                 "string",
                 "null"
               ]
+            },
+            "try_files": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "type": {
               "enum": [
@@ -1338,7 +1496,7 @@
       "type": "object"
     },
     "ServerSection": {
-      "description": "Global server listener, worker runtime, and `include` configuration.",
+      "description": "Global server listener, worker runtime, trusted proxies, and `include` configuration.",
       "properties": {
         "graceful_shutdown_secs": {
           "default": 15,
@@ -1387,6 +1545,17 @@
           "format": "uint",
           "minimum": 0.0,
           "type": "integer"
+        },
+        "real_ip_header": {
+          "default": "x-forwarded-for",
+          "type": "string"
+        },
+        "trusted_proxies": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "workers": {
           "default": 0,
@@ -1602,6 +1771,12 @@
             "unhealthy_threshold": 3
           }
         },
+        "keepalive_connections": {
+          "default": 32,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
         "name": {
           "default": "default_backend",
           "type": "string"
@@ -1693,6 +1868,17 @@
             "zstd": true
           }
         },
+        "cors": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CorsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "domains": {
           "default": [
             "localhost",
@@ -1730,6 +1916,10 @@
           "default": "default",
           "type": "string"
         },
+        "immutable_assets": {
+          "default": false,
+          "type": "boolean"
+        },
         "index_files": {
           "default": [
             "index.html",
@@ -1746,6 +1936,17 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "maintenance": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MaintenanceConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "ports": {
           "default": [],
@@ -1788,6 +1989,15 @@
           ],
           "default": null
         },
+        "static_max_age_secs": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "tls": {
           "anyOf": [
             {
@@ -1798,6 +2008,13 @@
             }
           ],
           "default": null
+        },
+        "try_files": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "type": "object"
@@ -1874,6 +2091,20 @@
         "bind_addr": "127.0.0.1:9090",
         "enabled": true,
         "unix_socket": null
+      }
+    },
+    "cache": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/CacheSection"
+        }
+      ],
+      "default": {
+        "enabled": true,
+        "max_entries": 2048,
+        "max_file_bytes": 524288,
+        "proxy_microcache_enabled": true,
+        "stat_ttl_ms": 500
       }
     },
     "license": {
@@ -2016,6 +2247,8 @@
         "keep_alive_timeout_secs": 65,
         "listen": "0.0.0.0:8080",
         "max_connections": 100000,
+        "real_ip_header": "x-forwarded-for",
+        "trusted_proxies": [],
         "workers": 0
       }
     },
@@ -2088,6 +2321,7 @@
             "precompressed_files": true,
             "zstd": true
           },
+          "cors": null,
           "domains": [
             "localhost",
             "127.0.0.1"
@@ -2096,17 +2330,21 @@
           "headers": [],
           "https_ports": [],
           "id": "default",
+          "immutable_assets": false,
           "index_files": [
             "index.html",
             "index.htm"
           ],
           "listen_ips": [],
+          "maintenance": null,
           "ports": [],
           "rewrites": [],
           "root_dir": "./public",
           "routes": [],
           "security": null,
-          "tls": null
+          "static_max_age_secs": null,
+          "tls": null,
+          "try_files": []
         }
       ],
       "items": {

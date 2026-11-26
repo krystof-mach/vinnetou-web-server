@@ -269,6 +269,8 @@ pub fn migrate_apache_config(apache_src: &str) -> Result<MigrationResult> {
                             rewrites: Vec::new(),
                             headers: Vec::new(),
                             security: None,
+                            cors: None,
+                            cache_ttl_secs: None,
                             lua_script: None,
                         });
                         converted_directives += 1;
@@ -296,6 +298,8 @@ pub fn migrate_apache_config(apache_src: &str) -> Result<MigrationResult> {
                         rewrites: Vec::new(),
                         headers: Vec::new(),
                         security: None,
+                        cors: None,
+                        cache_ttl_secs: None,
                         lua_script: None,
                     });
                     converted_directives += 1;
@@ -390,6 +394,8 @@ pub fn migrate_apache_config(apache_src: &str) -> Result<MigrationResult> {
                             rewrites: Vec::new(),
                             headers: Vec::new(),
                             security: None,
+                            cors: None,
+                            cache_ttl_secs: None,
                             lua_script: None,
                         });
                         converted_directives += 1;
@@ -409,6 +415,18 @@ pub fn migrate_apache_config(apache_src: &str) -> Result<MigrationResult> {
                     .map(|a| a.eq_ignore_ascii_case("none"))
                     .unwrap_or(false);
                 converted_directives += 1;
+            }
+            (_, "fallbackresource") => {
+                if let Some(target) = args.first() {
+                    let vh = ensure_vhost(&mut cfg, active_vhost_idx);
+                    let normalized = if target.starts_with('/') || target.starts_with('=') {
+                        target.clone()
+                    } else {
+                        format!("/{target}")
+                    };
+                    vh.try_files = vec!["$uri".into(), "$uri/".into(), normalized];
+                    converted_directives += 1;
+                }
             }
             _ => {
                 warnings.push(MigrationWarning {
