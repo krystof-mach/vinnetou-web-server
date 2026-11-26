@@ -60,6 +60,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 ## Common CLI Commands
 ```powershell
 vinnetou.exe check -c vinnetou.toml
+vinnetou.exe schema --out vinnetou.schema.json
 vinnetou.exe trust -c vinnetou.toml
 vinnetou.exe start -c vinnetou.toml
 vinnetou.exe stop -c vinnetou.toml
@@ -70,3 +71,8 @@ vinnetou.exe bench -c vinnetou.toml --requests 5000 --concurrency 32
 vinnetou.exe plugin install plugins\hello-lua.vpkg -c vinnetou.toml
 vinnetou.exe migrate-apache C:\path\to\httpd.conf --out vinnetou.toml
 ```
+
+## Key Configuration Highlights
+- **Per-VHost Ports & Hot-Reload**: Add `ports = [8081]` and/or `https_ports = [8444]` to any `[[vhosts]]` block for port-isolated virtual hosting. Multiple vhosts can share a port by `domains` (SNI/Host), and `vinnetou reload` adds/removes port listeners with zero downtime.
+- **Slowloris Protection (`[security.slowloris_protection]`)**: Enforces `header_read_timeout_secs` and `min_throughput_bps` across HTTP/1.1, TLS, and body streams, returning `408 Request Timeout` and closing stalled connections immediately (supports per-vhost overrides under `[vhosts.security.slowloris_protection]`).
+- **PHP-FPM / FastCGI (`*.php`)**: Route extension globs such as `path = "*.php"` to a `type = "fast_cgi"` handler backed by a `protocol = "fast_cgi"` upstream pool (active healthchecks verify TCP reachability without sending HTTP `/healthz` probes).

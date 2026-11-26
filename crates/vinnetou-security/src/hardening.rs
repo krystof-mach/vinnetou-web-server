@@ -73,7 +73,7 @@ pub fn evaluate_slowloris(
     if !cfg.enabled {
         return HardeningDecision::Allow;
     }
-    if elapsed.as_secs() > cfg.header_read_timeout_secs {
+    if elapsed >= Duration::from_secs(cfg.header_read_timeout_secs) {
         return HardeningDecision::Block {
             status: 408,
             rule: "slowloris_protection.header_read_timeout".into(),

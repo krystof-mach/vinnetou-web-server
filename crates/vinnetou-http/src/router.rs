@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 //! Radix-tree (`matchit`) VHost router, compiled regex URL rewriter, and header manipulator.
 
+use glob::Pattern;
 use regex::Regex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::Path;
 use vinnetou_config::{
-    HeaderOp, HeaderRuleConfig, HeaderTarget, RewriteRuleConfig, RouteConfig, VinnetouConfig,
-    VirtualHostConfig,
+    HeaderOp, HeaderRuleConfig, HeaderTarget, RewriteRuleConfig, RouteConfig, RouteHandlerConfig,
+    TlsMode, VinnetouConfig, VirtualHostConfig,
 };
 use vinnetou_core::{Result, VinnetouError};
 
@@ -30,14 +33,18 @@ pub enum RewriteOutcome {
 pub struct CompiledVhost {
     pub config: VirtualHostConfig,
     pub radix: matchit::Router<usize>,
+    pub glob_routes: Vec<(Pattern, usize)>,
     pub rewrites: Vec<CompiledRewrite>,
     pub route_rewrites: Vec<Vec<CompiledRewrite>>,
+    pub http_ports: Vec<u16>,
+    pub https_ports: Vec<u16>,
+    pub listen_ips: Vec<IpAddr>,
 }
 
 /// Multi-host Radix router compiled from `VinnetouConfig`.
 pub struct RouterTable {
-    exact_hosts: HashMap<String, usize>,
-    wildcard_hosts: Vec<(String, usize)>,
+    global_http_port: u16,
+    global_https_port: Option<u16>,
     vhosts: Vec<CompiledVhost>,
 }
 
@@ -49,75 +56,175 @@ pub struct RouteMatch<'a> {
     pub params: BTreeMap<String, String>,
 }
 
+/// Splits a `Host` header (IPv4, hostname, or bracketed IPv6) into `(lowercase_host, Option<port>)`.
+pub fn split_host_port(host_header: &str) -> (String, Option<u16>) {
+    let trimmed = host_header.trim();
+    if trimmed.starts_with('[') {
+        if let Some(end_bracket) = trimmed.find(']') {
+            let host_part = &trimmed[..=end_bracket];
+            let rest = &trimmed[end_bracket + 1..];
+            let port = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (host_part.to_ascii_lowercase(), port);
+        }
+    }
+    if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if !h.contains(':') {
+            if let Ok(port) = p.parse::<u16>() {
+                return (h.to_ascii_lowercase(), Some(port));
+            }
+        }
+    }
+    (trimmed.to_ascii_lowercase(), None)
+}
+
 impl RouterTable {
-    /// Compiles all Virtual Hosts, `matchit` radix routes, and regex rewrites into memory.
+    /// Compiles all Virtual Hosts, `matchit` radix routes, glob extension routes,
+    /// per-vhost port bindings, and regex rewrites into memory.
     pub fn compile(cfg: &VinnetouConfig) -> Result<Self> {
-        let mut exact_hosts = HashMap::new();
-        let mut wildcard_hosts = Vec::new();
+        let global_http_port = cfg
+            .server
+            .listen
+            .parse::<std::net::SocketAddr>()
+            .map(|a| a.port())
+            .unwrap_or(8080);
+        let global_https_port = cfg
+            .server
+            .https_listen
+            .as_deref()
+            .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+            .map(|a| a.port());
+
         let mut vhosts = Vec::with_capacity(cfg.vhosts.len());
 
-        for (v_idx, vh) in cfg.vhosts.iter().enumerate() {
-            for domain in &vh.domains {
-                let lower = domain.to_ascii_lowercase();
-                if let Some(suffix) = lower.strip_prefix("*.") {
-                    wildcard_hosts.push((format!(".{suffix}"), v_idx));
-                } else {
-                    exact_hosts.insert(lower, v_idx);
-                }
-            }
+        for vh in &cfg.vhosts {
+            let effective_tls_mode = vh.tls.as_ref().map(|t| t.mode).unwrap_or(cfg.tls.mode);
+            let (http_ports, https_ports) = if vh.has_custom_ports() {
+                (
+                    vh.effective_http_ports(),
+                    if effective_tls_mode != TlsMode::Off {
+                        vh.effective_https_ports()
+                    } else {
+                        Vec::new()
+                    },
+                )
+            } else {
+                (
+                    vec![global_http_port],
+                    if effective_tls_mode != TlsMode::Off {
+                        global_https_port.into_iter().collect()
+                    } else {
+                        Vec::new()
+                    },
+                )
+            };
 
             let mut radix = matchit::Router::new();
+            let mut glob_routes = Vec::new();
             let mut route_rewrites = Vec::with_capacity(vh.routes.len());
             for (r_idx, route) in vh.routes.iter().enumerate() {
-                radix.insert(&route.path, r_idx).map_err(|e| {
-                    VinnetouError::Config(format!(
-                        "Radix router conflict on path '{}' in vhost '{}': {e}",
-                        route.path, vh.id
-                    ))
-                })?;
+                if !route.path.contains('{') && route.path.contains('*') {
+                    let pattern = Pattern::new(&route.path).map_err(|e| {
+                        VinnetouError::Config(format!(
+                            "Invalid glob route pattern '{}' in vhost '{}': {e}",
+                            route.path, vh.id
+                        ))
+                    })?;
+                    glob_routes.push((pattern, r_idx));
+                } else {
+                    radix.insert(&route.path, r_idx).map_err(|e| {
+                        VinnetouError::Config(format!(
+                            "Radix router conflict on path '{}' in vhost '{}': {e}",
+                            route.path, vh.id
+                        ))
+                    })?;
+                }
                 route_rewrites.push(compile_rewrites(&route.rewrites)?);
             }
 
             let rewrites = compile_rewrites(&vh.rewrites)?;
+            let listen_ips = vh.effective_bind_ips();
             vhosts.push(CompiledVhost {
                 config: vh.clone(),
                 radix,
+                glob_routes,
                 rewrites,
                 route_rewrites,
+                http_ports,
+                https_ports,
+                listen_ips,
             });
         }
 
         Ok(Self {
-            exact_hosts,
-            wildcard_hosts,
+            global_http_port,
+            global_https_port,
             vhosts,
         })
     }
 
-    /// Resolves Virtual Host and Radix route for a `(host_header, path, method)` tuple.
+    /// Resolves Virtual Host and route for a `(host_header, path, method)` tuple without port filter.
     pub fn resolve<'a>(&'a self, host: &str, path: &str, method: &str) -> Option<RouteMatch<'a>> {
-        let vh = self.resolve_vhost(host)?;
-        if let Ok(matched) = vh.radix.at(path) {
+        self.resolve_on_port(host, path, method, None, None)
+    }
+
+    /// Resolves Virtual Host and route for `(host_header, path, method)` scoped to a listener port and TLS state.
+    pub fn resolve_on_port<'a>(
+        &'a self,
+        host: &str,
+        path: &str,
+        method: &str,
+        local_port: Option<u16>,
+        is_tls: Option<bool>,
+    ) -> Option<RouteMatch<'a>> {
+        let vh = self.resolve_vhost_on_port(host, local_port, is_tls)?;
+
+        // Check radix router first (holding aside generic catch-all `/{*rest}` so extension globs like `*.php` win)
+        let radix_match = vh.radix.at(path).ok().and_then(|matched| {
             let route_idx = *matched.value;
             let route = &vh.config.routes[route_idx];
-            if route.methods.is_empty()
-                || route
-                    .methods
-                    .iter()
-                    .any(|m| m.eq_ignore_ascii_case(method))
-            {
-                let params = matched
+            if method_allowed(route, method) {
+                let params: BTreeMap<String, String> = matched
                     .params
                     .iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect();
+                Some((route_idx, route, params))
+            } else {
+                None
+            }
+        });
+
+        let is_catchall_radix = radix_match
+            .as_ref()
+            .is_some_and(|(_, rt, _)| rt.path == "/{*rest}");
+
+        if let Some((route_idx, route, params)) = radix_match.as_ref() {
+            if !is_catchall_radix {
                 return Some(RouteMatch {
                     vhost: vh,
                     route: Some(route),
-                    route_index: Some(route_idx),
-                    params,
+                    route_index: Some(*route_idx),
+                    params: params.clone(),
                 });
             }
+        }
+
+        if let Some((route_idx, route)) = self.match_glob_route(vh, path, method) {
+            return Some(RouteMatch {
+                vhost: vh,
+                route: Some(route),
+                route_index: Some(route_idx),
+                params: BTreeMap::new(),
+            });
+        }
+
+        if let Some((route_idx, route, params)) = radix_match {
+            return Some(RouteMatch {
+                vhost: vh,
+                route: Some(route),
+                route_index: Some(route_idx),
+                params,
+            });
         }
 
         Some(RouteMatch {
@@ -128,27 +235,191 @@ impl RouterTable {
         })
     }
 
-    /// Resolves Virtual Host by exact host, wildcard host, or fallback to first vhost.
-    pub fn resolve_vhost(&self, host_header: &str) -> Option<&CompiledVhost> {
-        let host_only = host_header
-            .split(':')
-            .next()
-            .unwrap_or(host_header)
-            .to_ascii_lowercase();
-
-        if let Some(&idx) = self.exact_hosts.get(&host_only) {
-            return self.vhosts.get(idx);
+    fn match_glob_route<'a>(
+        &self,
+        vh: &'a CompiledVhost,
+        path: &str,
+        method: &str,
+    ) -> Option<(usize, &'a RouteConfig)> {
+        if vh.glob_routes.is_empty() {
+            return None;
         }
-        for (suffix, idx) in &self.wildcard_hosts {
-            if host_only.ends_with(suffix.as_str()) {
-                return self.vhosts.get(*idx);
+        let trimmed = path.trim_start_matches('/');
+        for (pat, r_idx) in &vh.glob_routes {
+            let route = &vh.config.routes[*r_idx];
+            if !method_allowed(route, method) {
+                continue;
+            }
+            if pat.matches(path) || pat.matches(trimmed) {
+                return Some((*r_idx, route));
+            }
+            if path.ends_with('/') {
+                if let Some(candidate) = self.directory_glob_candidate(vh, route, path, pat) {
+                    if pat.matches(&candidate) || pat.matches(candidate.trim_start_matches('/')) {
+                        return Some((*r_idx, route));
+                    }
+                }
             }
         }
-        if let Some(&idx) = self.exact_hosts.get("*") {
-            return self.vhosts.get(idx);
-        }
-        self.vhosts.first()
+        None
     }
+
+    fn directory_glob_candidate(
+        &self,
+        vh: &CompiledVhost,
+        route: &RouteConfig,
+        dir_path: &str,
+        pat: &Pattern,
+    ) -> Option<String> {
+        let index_script = match &route.handler {
+            RouteHandlerConfig::FastCgi { index_script, .. } => index_script.as_deref(),
+            _ => None,
+        };
+        let root_dir = match &route.handler {
+            RouteHandlerConfig::FastCgi { document_root, .. } => {
+                document_root.as_deref().or(vh.config.root_dir.as_deref())
+            }
+            _ => vh.config.root_dir.as_deref(),
+        };
+
+        if let Some(root) = root_dir {
+            let root_p = Path::new(root);
+            if root_p.exists() {
+                let rel_dir = dir_path.trim_start_matches('/');
+                let target_dir = if rel_dir.is_empty() {
+                    root_p.to_path_buf()
+                } else {
+                    root_p.join(rel_dir)
+                };
+                if target_dir.is_dir() {
+                    for idx in &vh.config.index_files {
+                        if target_dir.join(idx).is_file() {
+                            let cand = format!("{dir_path}{idx}");
+                            return if pat.matches(&cand) || pat.matches(cand.trim_start_matches('/')) {
+                                Some(cand)
+                            } else {
+                                None
+                            };
+                        }
+                    }
+                    if let Some(script) = index_script {
+                        if target_dir.join(script).is_file() {
+                            return Some(format!("{dir_path}{script}"));
+                        }
+                    }
+                    if vh.config.autoindex.enabled {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        if let Some(script) = index_script {
+            return Some(format!("{dir_path}{script}"));
+        }
+        for idx in &vh.config.index_files {
+            let cand = format!("{dir_path}{idx}");
+            if pat.matches(&cand) || pat.matches(cand.trim_start_matches('/')) {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    /// Resolves Virtual Host by exact host, wildcard host, or fallback without port filter.
+    pub fn resolve_vhost(&self, host_header: &str) -> Option<&CompiledVhost> {
+        self.resolve_vhost_on_port(host_header, None, None)
+    }
+
+    /// Resolves Virtual Host scoped strictly to `(local_port, is_tls)`.
+    /// A request on a port never falls back to a vhost configured only for a different port.
+    pub fn resolve_vhost_on_port(
+        &self,
+        host_header: &str,
+        local_port: Option<u16>,
+        is_tls: Option<bool>,
+    ) -> Option<&CompiledVhost> {
+        let (host_only, host_port) = split_host_port(host_header);
+        if let (Some(lp), Some(hp)) = (local_port, host_port) {
+            if lp != hp {
+                return None;
+            }
+        }
+
+        let effective_port = local_port.or(host_port);
+        let eligible: Vec<&CompiledVhost> = self
+            .vhosts
+            .iter()
+            .filter(|vh| self.vhost_accepts_port(vh, effective_port, is_tls))
+            .collect();
+
+        if eligible.is_empty() {
+            return None;
+        }
+
+        // 1. Exact domain match
+        if let Some(vh) = eligible.iter().find(|vh| {
+            vh.config
+                .domains
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(&host_only))
+        }) {
+            return Some(*vh);
+        }
+
+        // 2. Wildcard domain match (`*.example.com`)
+        for vh in &eligible {
+            for d in &vh.config.domains {
+                let lower = d.to_ascii_lowercase();
+                if let Some(suffix) = lower.strip_prefix("*.") {
+                    if host_only.ends_with(&format!(".{suffix}")) {
+                        return Some(*vh);
+                    }
+                }
+            }
+        }
+
+        // 3. Explicit catch-all (`*` or empty domains list)
+        if let Some(vh) = eligible.iter().find(|vh| {
+            vh.config.domains.is_empty() || vh.config.domains.iter().any(|d| d == "*")
+        }) {
+            return Some(*vh);
+        }
+
+        // 4. Only preserve implicit fallback when no explicit port is bound (legacy/unit path)
+        if local_port.is_none() && host_port.is_none() {
+            return eligible.first().copied();
+        }
+
+        None
+    }
+
+    fn vhost_accepts_port(
+        &self,
+        vh: &CompiledVhost,
+        effective_port: Option<u16>,
+        is_tls: Option<bool>,
+    ) -> bool {
+        match (effective_port, is_tls) {
+            (Some(p), Some(false)) => vh.http_ports.contains(&p),
+            (Some(p), Some(true)) => vh.https_ports.contains(&p),
+            (Some(p), None) => vh.http_ports.contains(&p) || vh.https_ports.contains(&p),
+            (None, Some(false)) => vh.http_ports.contains(&self.global_http_port),
+            (None, Some(true)) => self
+                .global_https_port
+                .map(|gp| vh.https_ports.contains(&gp))
+                .unwrap_or(!vh.config.has_custom_ports()),
+            (None, None) => !vh.config.has_custom_ports(),
+        }
+    }
+}
+
+fn method_allowed(route: &RouteConfig, method: &str) -> bool {
+    route.methods.is_empty()
+        || route
+            .methods
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(method))
 }
 
 /// Compiles rewrite rules into regex matchers.

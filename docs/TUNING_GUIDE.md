@@ -66,6 +66,12 @@ sudo sysctl --system
    - Pre-generate `.br` and `.zst` sidecar files alongside static bundles and keep `compression.precompressed_files = true` to avoid per-request compression CPU cost.
 5. **Non-Blocking Access Logging**:
    - Keep `observability.access_log.buffer_capacity >= 4096` so disk I/O never stalls worker threads, or disable access logging on ultra-high-QPS edge nodes while retaining Prometheus `/metrics`.
+6. **Per-VHost Ports (`ports` / `https_ports`)**:
+   - Assign dedicated HTTP/HTTPS ports per `[[vhosts]]` block (or share a port across multiple domains with strict port isolation). Running `vinnetou reload` binds new vhost ports and retires removed ones dynamically.
+7. **Slowloris Hardening (`[security.slowloris_protection]`)**:
+   - Tune `header_read_timeout_secs` (default `5`) and `min_throughput_bps` (default `100`) globally or per vhost (`[vhosts.security.slowloris_protection]`); stalled or slow-trickle connections are terminated with `408 Request Timeout`.
+8. **PHP-FPM via FastCGI (`protocol = "fast_cgi"`)**:
+   - Use `protocol = "fast_cgi"` on PHP-FPM upstream pools and `path = "*.php"` with `type = "fast_cgi"` routes (`index_script = "index.php"`). Healthchecks for FastCGI pools perform TCP socket checks rather than HTTP `/healthz` probes (see `examples/php-fpm-vinnetou.toml`).
 
 ---
 

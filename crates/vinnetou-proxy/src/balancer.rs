@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use vinnetou_config::{LoadBalanceStrategy, UpstreamPoolConfig};
+use vinnetou_config::{
+    LoadBalanceStrategy, RouteHandlerConfig, UpstreamPoolConfig, UpstreamProtocol,
+    VirtualHostConfig,
+};
 
 /// Circuit breaker state for an upstream backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,14 +288,29 @@ impl Default for BalancerRegistry {
 
 impl BalancerRegistry {
     pub fn new(configs: &[UpstreamPoolConfig]) -> Self {
-        let map = Self::build_map(configs);
+        Self::new_with_vhosts(configs, &[])
+    }
+
+    pub fn new_with_vhosts(
+        configs: &[UpstreamPoolConfig],
+        vhosts: &[VirtualHostConfig],
+    ) -> Self {
+        let map = Self::build_map(configs, vhosts);
         Self {
             pools: ArcSwap::from_pointee(map),
         }
     }
 
     pub fn reload(&self, configs: &[UpstreamPoolConfig]) {
-        let map = Self::build_map(configs);
+        self.reload_with_vhosts(configs, &[]);
+    }
+
+    pub fn reload_with_vhosts(
+        &self,
+        configs: &[UpstreamPoolConfig],
+        vhosts: &[VirtualHostConfig],
+    ) {
+        let map = Self::build_map(configs, vhosts);
         self.pools.store(Arc::new(map));
     }
 
@@ -304,13 +322,31 @@ impl BalancerRegistry {
         self.pools.load().values().cloned().collect()
     }
 
-    fn build_map(configs: &[UpstreamPoolConfig]) -> HashMap<String, Arc<UpstreamPoolRuntime>> {
+    fn build_map(
+        configs: &[UpstreamPoolConfig],
+        vhosts: &[VirtualHostConfig],
+    ) -> HashMap<String, Arc<UpstreamPoolRuntime>> {
+        let mut fastcgi_upstreams = std::collections::HashSet::new();
+        for vh in vhosts {
+            for rt in &vh.routes {
+                if let RouteHandlerConfig::FastCgi { upstream, .. } = &rt.handler {
+                    fastcgi_upstreams.insert(upstream.as_str());
+                }
+            }
+        }
+
         configs
             .iter()
             .map(|c| {
+                let mut effective = c.clone();
+                // Ensure FastCGI pools never get probed with HTTP /healthz requests
+                // even if the user omitted `protocol = "fast_cgi"` in [[upstreams]].
+                if fastcgi_upstreams.contains(effective.name.as_str()) {
+                    effective.protocol = UpstreamProtocol::FastCgi;
+                }
                 (
-                    c.name.clone(),
-                    Arc::new(UpstreamPoolRuntime::from_config(c.clone())),
+                    effective.name.clone(),
+                    Arc::new(UpstreamPoolRuntime::from_config(effective)),
                 )
             })
             .collect()

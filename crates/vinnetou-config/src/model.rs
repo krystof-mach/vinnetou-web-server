@@ -568,13 +568,17 @@ fn default_forward_auth_timeout() -> u64 {
     3000
 }
 
-/// Virtual Host definition (name-based and IP-based).
+/// Virtual Host definition (name-based, IP-based, and port-based).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct VirtualHostConfig {
     pub id: String,
     pub domains: Vec<String>,
     pub listen_ips: Vec<String>,
+    #[serde(default, alias = "port", deserialize_with = "deserialize_port_list")]
+    pub ports: Vec<u16>,
+    #[serde(default, alias = "https_port", deserialize_with = "deserialize_port_list")]
+    pub https_ports: Vec<u16>,
     pub root_dir: Option<String>,
     pub index_files: Vec<String>,
     pub autoindex: AutoIndexConfig,
@@ -588,12 +592,91 @@ pub struct VirtualHostConfig {
     pub error_pages: BTreeMap<String, String>,
 }
 
+fn deserialize_port_list<'de, D>(deserializer: D) -> std::result::Result<Vec<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(u16),
+        Many(Vec<u16>),
+    }
+
+    match Option::<OneOrMany>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(OneOrMany::One(p)) => Ok(vec![p]),
+        Some(OneOrMany::Many(ps)) => Ok(ps),
+    }
+}
+
+impl VirtualHostConfig {
+    /// Returns deduplicated HTTP ports configured for this virtual host via `ports`
+    /// or `ip:port` entries in `listen_ips`.
+    pub fn effective_http_ports(&self) -> Vec<u16> {
+        let mut out = Vec::new();
+        for &p in &self.ports {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        for entry in &self.listen_ips {
+            if let Ok(sock) = entry.parse::<std::net::SocketAddr>() {
+                if !out.contains(&sock.port()) {
+                    out.push(sock.port());
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns deduplicated HTTPS ports configured for this virtual host via `https_ports`.
+    pub fn effective_https_ports(&self) -> Vec<u16> {
+        let mut out = Vec::new();
+        for &p in &self.https_ports {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Returns true if this virtual host specifies any custom HTTP or HTTPS ports.
+    pub fn has_custom_ports(&self) -> bool {
+        !self.ports.is_empty()
+            || !self.https_ports.is_empty()
+            || self
+                .listen_ips
+                .iter()
+                .any(|entry| entry.parse::<std::net::SocketAddr>().is_ok())
+    }
+
+    /// Parses deduplicated bind IP addresses from `listen_ips` (supporting `ip` and `ip:port`).
+    pub fn effective_bind_ips(&self) -> Vec<std::net::IpAddr> {
+        let mut out = Vec::new();
+        for entry in &self.listen_ips {
+            let ip = entry
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .or_else(|| entry.parse::<std::net::SocketAddr>().ok().map(|s| s.ip()));
+            if let Some(ip) = ip {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+        out
+    }
+}
+
 impl Default for VirtualHostConfig {
     fn default() -> Self {
         Self {
             id: "default".to_string(),
             domains: vec!["localhost".to_string(), "127.0.0.1".to_string()],
             listen_ips: Vec::new(),
+            ports: Vec::new(),
+            https_ports: Vec::new(),
             root_dir: Some("./public".to_string()),
             index_files: vec!["index.html".to_string(), "index.htm".to_string()],
             autoindex: AutoIndexConfig::default(),

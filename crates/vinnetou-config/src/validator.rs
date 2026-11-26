@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 //! Compiler-style configuration diagnostics and validation engine (`vinnetou check`).
 
-use crate::model::{RouteHandlerConfig, TlsMode, VinnetouConfig, VirtualHostConfig};
+use crate::model::{
+    RouteHandlerConfig, TlsMode, UpstreamProtocol, VinnetouConfig, VirtualHostConfig,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -186,6 +188,7 @@ pub fn validate_config(config: &VinnetouConfig) -> ValidationReport {
 
     // 4. Validate Upstream Pools
     let mut upstream_names = HashSet::new();
+    let mut upstream_protocols = HashMap::new();
     for (idx, pool) in config.upstreams.iter().enumerate() {
         if !upstream_names.insert(pool.name.clone()) {
             diags.push(ConfigDiagnostic {
@@ -195,6 +198,8 @@ pub fn validate_config(config: &VinnetouConfig) -> ValidationReport {
                 message: format!("Duplicate upstream pool name '{}'", pool.name),
                 hint: None,
             });
+        } else {
+            upstream_protocols.insert(pool.name.clone(), pool.protocol);
         }
         if pool.servers.is_empty() {
             diags.push(ConfigDiagnostic {
@@ -207,10 +212,92 @@ pub fn validate_config(config: &VinnetouConfig) -> ValidationReport {
         }
     }
 
-    // 5. Validate Virtual Hosts, duplicate domains, routes, and rewrites
-    let mut domain_owners: HashMap<String, String> = HashMap::new();
+    // 5. Validate Virtual Hosts, per-vhost ports, duplicate domains per port, routes, and rewrites
+    let global_http_port = config
+        .server
+        .listen
+        .parse::<SocketAddr>()
+        .ok()
+        .map(|a| a.port());
+    let global_https_port = config
+        .server
+        .https_listen
+        .as_deref()
+        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .map(|a| a.port());
+    let admin_port = if config.admin_ui.enabled {
+        config
+            .admin_ui
+            .bind_addr
+            .parse::<SocketAddr>()
+            .ok()
+            .map(|a| a.port())
+    } else {
+        None
+    };
+
+    let mut http_ports_in_use = HashSet::new();
+    let mut https_ports_in_use = HashSet::new();
+    if let Some(p) = global_http_port {
+        http_ports_in_use.insert(p);
+    }
+    if config.tls.mode != TlsMode::Off {
+        if let Some(p) = global_https_port {
+            https_ports_in_use.insert(p);
+        }
+    }
+
+    let mut reported_port_conflicts = HashSet::new();
+    if let (Some(hp), Some(sp)) = (global_http_port, global_https_port) {
+        if config.tls.mode != TlsMode::Off && hp == sp && reported_port_conflicts.insert(hp) {
+            diags.push(ConfigDiagnostic {
+                code: "E058".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: "server.https_listen".into(),
+                message: format!("Port {hp} cannot be used for both HTTP and HTTPS listeners"),
+                hint: Some("Use distinct ports for HTTP and HTTPS".into()),
+            });
+        }
+    }
+    if let Some(ap) = admin_port {
+        if global_http_port == Some(ap) && reported_port_conflicts.insert(ap) {
+            diags.push(ConfigDiagnostic {
+                code: "E058".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: "admin_ui.bind_addr".into(),
+                message: format!("Admin UI port {ap} conflicts with server.listen"),
+                hint: Some("Use a dedicated port for admin_ui.bind_addr".into()),
+            });
+        }
+        if config.tls.mode != TlsMode::Off
+            && global_https_port == Some(ap)
+            && reported_port_conflicts.insert(ap)
+        {
+            diags.push(ConfigDiagnostic {
+                code: "E058".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: "admin_ui.bind_addr".into(),
+                message: format!("Admin UI port {ap} conflicts with server.https_listen"),
+                hint: Some("Use a dedicated port for admin_ui.bind_addr".into()),
+            });
+        }
+    }
+
+    let mut domain_owners: HashMap<(bool, u16, String), String> = HashMap::new();
+    let mut port_ctx = VhostValidationContext {
+        global_tls_mode: config.tls.mode,
+        global_http_port,
+        global_https_port,
+        admin_port,
+        http_ports_in_use: &mut http_ports_in_use,
+        https_ports_in_use: &mut https_ports_in_use,
+        reported_port_conflicts: &mut reported_port_conflicts,
+        upstream_names: &upstream_names,
+        upstream_protocols: &upstream_protocols,
+        domain_owners: &mut domain_owners,
+    };
     for (v_idx, vhost) in config.vhosts.iter().enumerate() {
-        validate_vhost(v_idx, vhost, &upstream_names, &mut domain_owners, &mut diags);
+        validate_vhost(v_idx, vhost, &mut port_ctx, &mut diags);
     }
 
     ValidationReport { diagnostics: diags }
@@ -276,36 +363,238 @@ fn validate_tls_section(prefix: &str, tls: &crate::model::TlsSection, diags: &mu
     }
 }
 
+struct VhostValidationContext<'a> {
+    global_tls_mode: TlsMode,
+    global_http_port: Option<u16>,
+    global_https_port: Option<u16>,
+    admin_port: Option<u16>,
+    http_ports_in_use: &'a mut HashSet<u16>,
+    https_ports_in_use: &'a mut HashSet<u16>,
+    reported_port_conflicts: &'a mut HashSet<u16>,
+    upstream_names: &'a HashSet<String>,
+    upstream_protocols: &'a HashMap<String, UpstreamProtocol>,
+    domain_owners: &'a mut HashMap<(bool, u16, String), String>,
+}
+
 fn validate_vhost(
     v_idx: usize,
     vhost: &VirtualHostConfig,
-    upstreams: &HashSet<String>,
-    domain_owners: &mut HashMap<String, String>,
+    ctx: &mut VhostValidationContext<'_>,
     diags: &mut Vec<ConfigDiagnostic>,
 ) {
-    if vhost.domains.is_empty() && vhost.listen_ips.is_empty() {
+    if vhost.domains.is_empty() && vhost.listen_ips.is_empty() && !vhost.has_custom_ports() {
         diags.push(ConfigDiagnostic {
             code: "W050".into(),
             severity: DiagnosticSeverity::Warning,
             field_path: format!("vhosts[{v_idx}].domains"),
-            message: format!("VirtualHost '{}' has no domains or listen_ips", vhost.id),
+            message: format!("VirtualHost '{}' has no domains, listen_ips, or ports", vhost.id),
             hint: Some("Add at least one hostname such as 'localhost' or '*'".into()),
         });
     }
 
-    for domain in &vhost.domains {
-        let lower = domain.to_ascii_lowercase();
-        if let Some(prev_vhost) = domain_owners.insert(lower.clone(), vhost.id.clone()) {
+    // Validate listen_ips entries (either IP or IP:port)
+    for (ip_idx, entry) in vhost.listen_ips.iter().enumerate() {
+        if let Ok(sock) = entry.parse::<SocketAddr>() {
+            if sock.port() == 0 {
+                diags.push(ConfigDiagnostic {
+                    code: "E056".into(),
+                    severity: DiagnosticSeverity::Error,
+                    field_path: format!("vhosts[{v_idx}].listen_ips[{ip_idx}]"),
+                    message: format!("Invalid port 0 in listen_ips '{entry}' for vhost '{}'", vhost.id),
+                    hint: Some("Specify a non-zero TCP port (1-65535)".into()),
+                });
+            }
+        } else if entry.parse::<IpAddr>().is_err() {
             diags.push(ConfigDiagnostic {
-                code: "W051".into(),
-                severity: DiagnosticSeverity::Warning,
-                field_path: format!("vhosts[{v_idx}].domains"),
+                code: "E057".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: format!("vhosts[{v_idx}].listen_ips[{ip_idx}]"),
+                message: format!("Invalid IP or socket address '{entry}' in listen_ips"),
+                hint: Some("Use an IP address like '127.0.0.1' or socket address '127.0.0.1:8081'".into()),
+            });
+        }
+    }
+
+    // Validate ports and https_ports for 0 and duplicates
+    let mut seen_http_ports = HashSet::new();
+    for (p_idx, &port) in vhost.ports.iter().enumerate() {
+        if port == 0 {
+            diags.push(ConfigDiagnostic {
+                code: "E056".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: format!("vhosts[{v_idx}].ports[{p_idx}]"),
+                message: format!("Invalid port 0 in vhost '{}'", vhost.id),
+                hint: Some("Specify a valid TCP port in range 1..=65535".into()),
+            });
+        } else if !seen_http_ports.insert(port) {
+            diags.push(ConfigDiagnostic {
+                code: "E057".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: format!("vhosts[{v_idx}].ports[{p_idx}]"),
+                message: format!("Duplicate HTTP port {port} in vhost '{}'", vhost.id),
+                hint: Some("Remove duplicate port numbers from vhost.ports".into()),
+            });
+        }
+    }
+
+    let mut seen_https_ports = HashSet::new();
+    for (p_idx, &port) in vhost.https_ports.iter().enumerate() {
+        if port == 0 {
+            diags.push(ConfigDiagnostic {
+                code: "E056".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: format!("vhosts[{v_idx}].https_ports[{p_idx}]"),
+                message: format!("Invalid HTTPS port 0 in vhost '{}'", vhost.id),
+                hint: Some("Specify a valid TCP port in range 1..=65535".into()),
+            });
+        } else if !seen_https_ports.insert(port) {
+            diags.push(ConfigDiagnostic {
+                code: "E057".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: format!("vhosts[{v_idx}].https_ports[{p_idx}]"),
+                message: format!("Duplicate HTTPS port {port} in vhost '{}'", vhost.id),
+                hint: Some("Remove duplicate port numbers from vhost.https_ports".into()),
+            });
+        }
+    }
+
+    let effective_tls_mode = vhost.tls.as_ref().map(|t| t.mode).unwrap_or(ctx.global_tls_mode);
+    let custom_https_ports = vhost.effective_https_ports();
+    if !custom_https_ports.is_empty() && effective_tls_mode == TlsMode::Off {
+        diags.push(ConfigDiagnostic {
+            code: "E059".into(),
+            severity: DiagnosticSeverity::Error,
+            field_path: format!("vhosts[{v_idx}].https_ports"),
+            message: format!(
+                "VirtualHost '{}' defines https_ports {:?} while effective TLS mode is 'off'",
+                vhost.id, custom_https_ports
+            ),
+            hint: Some("Set tls.mode to 'local', 'auto', or 'custom', or remove https_ports".into()),
+        });
+    }
+
+    let (vh_http_ports, vh_https_ports) = if vhost.has_custom_ports() {
+        (
+            vhost.effective_http_ports(),
+            if effective_tls_mode != TlsMode::Off {
+                custom_https_ports
+            } else {
+                Vec::new()
+            },
+        )
+    } else {
+        (
+            ctx.global_http_port.into_iter().collect(),
+            if effective_tls_mode != TlsMode::Off {
+                ctx.global_https_port.into_iter().collect()
+            } else {
+                Vec::new()
+            },
+        )
+    };
+
+    for &port in &vh_http_ports {
+        ctx.http_ports_in_use.insert(port);
+        if ctx.https_ports_in_use.contains(&port) && ctx.reported_port_conflicts.insert(port) {
+            diags.push(ConfigDiagnostic {
+                code: "E058".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: format!("vhosts[{v_idx}].ports"),
                 message: format!(
-                    "Domain '{lower}' in vhost '{}' shadows earlier vhost '{prev_vhost}'",
+                    "Port {port} in vhost '{}' conflicts with an active HTTPS listener port",
                     vhost.id
                 ),
-                hint: Some("Ensure each domain maps to a unique VirtualHost".into()),
+                hint: Some("Use distinct ports for HTTP and HTTPS listeners".into()),
             });
+        }
+        if ctx.admin_port == Some(port) && ctx.reported_port_conflicts.insert(port) {
+            diags.push(ConfigDiagnostic {
+                code: "E058".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: format!("vhosts[{v_idx}].ports"),
+                message: format!(
+                    "Port {port} in vhost '{}' conflicts with admin_ui.bind_addr",
+                    vhost.id
+                ),
+                hint: Some("Choose a port not used by Admin UI".into()),
+            });
+        }
+    }
+
+    for &port in &vh_https_ports {
+        ctx.https_ports_in_use.insert(port);
+        if ctx.http_ports_in_use.contains(&port) && ctx.reported_port_conflicts.insert(port) {
+            diags.push(ConfigDiagnostic {
+                code: "E058".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: format!("vhosts[{v_idx}].https_ports"),
+                message: format!(
+                    "HTTPS port {port} in vhost '{}' conflicts with an active HTTP listener port",
+                    vhost.id
+                ),
+                hint: Some("Use distinct ports for HTTP and HTTPS listeners".into()),
+            });
+        }
+        if ctx.admin_port == Some(port) && ctx.reported_port_conflicts.insert(port) {
+            diags.push(ConfigDiagnostic {
+                code: "E058".into(),
+                severity: DiagnosticSeverity::Error,
+                field_path: format!("vhosts[{v_idx}].https_ports"),
+                message: format!(
+                    "HTTPS port {port} in vhost '{}' conflicts with admin_ui.bind_addr",
+                    vhost.id
+                ),
+                hint: Some("Choose a port not used by Admin UI".into()),
+            });
+        }
+    }
+
+    for domain in &vhost.domains {
+        let lower = domain.to_ascii_lowercase();
+        let mut checked_any_port = false;
+        for &port in &vh_http_ports {
+            checked_any_port = true;
+            if let Some(prev_vhost) = ctx.domain_owners.insert((false, port, lower.clone()), vhost.id.clone()) {
+                diags.push(ConfigDiagnostic {
+                    code: "E051".into(),
+                    severity: DiagnosticSeverity::Error,
+                    field_path: format!("vhosts[{v_idx}].domains"),
+                    message: format!(
+                        "Domain '{lower}' on HTTP port {port} in vhost '{}' conflicts with vhost '{prev_vhost}'",
+                        vhost.id
+                    ),
+                    hint: Some("Use distinct domains on a shared port, or assign distinct ports".into()),
+                });
+            }
+        }
+        for &port in &vh_https_ports {
+            checked_any_port = true;
+            if let Some(prev_vhost) = ctx.domain_owners.insert((true, port, lower.clone()), vhost.id.clone()) {
+                diags.push(ConfigDiagnostic {
+                    code: "E051".into(),
+                    severity: DiagnosticSeverity::Error,
+                    field_path: format!("vhosts[{v_idx}].domains"),
+                    message: format!(
+                        "Domain '{lower}' on HTTPS port {port} in vhost '{}' conflicts with vhost '{prev_vhost}'",
+                        vhost.id
+                    ),
+                    hint: Some("Use distinct domains on a shared port, or assign distinct ports".into()),
+                });
+            }
+        }
+        if !checked_any_port {
+            if let Some(prev_vhost) = ctx.domain_owners.insert((false, 0, lower.clone()), vhost.id.clone()) {
+                diags.push(ConfigDiagnostic {
+                    code: "E051".into(),
+                    severity: DiagnosticSeverity::Error,
+                    field_path: format!("vhosts[{v_idx}].domains"),
+                    message: format!(
+                        "Domain '{lower}' in vhost '{}' conflicts with vhost '{prev_vhost}'",
+                        vhost.id
+                    ),
+                    hint: Some("Ensure each domain maps to a unique VirtualHost per port".into()),
+                });
+            }
         }
     }
 
@@ -326,20 +615,19 @@ fn validate_vhost(
     }
 
     for (rt_idx, route) in vhost.routes.iter().enumerate() {
-        if !route.path.starts_with('/') {
+        if !route.path.starts_with('/') && !route.path.starts_with("*.") {
             diags.push(ConfigDiagnostic {
                 code: "E053".into(),
                 severity: DiagnosticSeverity::Error,
                 field_path: format!("vhosts[{v_idx}].routes[{rt_idx}].path"),
-                message: format!("Route path '{}' must start with '/'", route.path),
+                message: format!("Route path '{}' must start with '/' or '*.'", route.path),
                 hint: None,
             });
         }
 
         match &route.handler {
-            RouteHandlerConfig::Proxy { upstream, .. }
-            | RouteHandlerConfig::FastCgi { upstream, .. } => {
-                if !upstreams.contains(upstream) && !upstream.contains(':') {
+            RouteHandlerConfig::Proxy { upstream, .. } => {
+                if !ctx.upstream_names.contains(upstream) && !upstream.contains(':') {
                     diags.push(ConfigDiagnostic {
                         code: "E054".into(),
                         severity: DiagnosticSeverity::Error,
@@ -349,6 +637,31 @@ fn validate_vhost(
                         ),
                         hint: Some("Define [[upstreams]] with matching name or provide host:port".into()),
                     });
+                }
+            }
+            RouteHandlerConfig::FastCgi { upstream, .. } => {
+                if !ctx.upstream_names.contains(upstream) && !upstream.contains(':') {
+                    diags.push(ConfigDiagnostic {
+                        code: "E054".into(),
+                        severity: DiagnosticSeverity::Error,
+                        field_path: format!("vhosts[{v_idx}].routes[{rt_idx}].handler.upstream"),
+                        message: format!(
+                            "Referenced upstream '{upstream}' is not defined in [upstreams] and is not a direct host:port"
+                        ),
+                        hint: Some("Define [[upstreams]] with matching name or provide host:port".into()),
+                    });
+                } else if let Some(&proto) = ctx.upstream_protocols.get(upstream) {
+                    if proto != UpstreamProtocol::FastCgi {
+                        diags.push(ConfigDiagnostic {
+                            code: "W055".into(),
+                            severity: DiagnosticSeverity::Warning,
+                            field_path: format!("vhosts[{v_idx}].routes[{rt_idx}].handler.upstream"),
+                            message: format!(
+                                "FastCGI route references upstream '{upstream}' with protocol '{proto:?}' instead of 'fast_cgi'"
+                            ),
+                            hint: Some("Set protocol = \"fast_cgi\" on the [[upstreams]] pool to disable HTTP health probes".into()),
+                        });
+                    }
                 }
             }
             _ => {}

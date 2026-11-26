@@ -616,30 +616,60 @@ fn cmd_check(config_path: &PathBuf) -> Result<()> {
 }
 
 async fn cmd_reload(config_path: &PathBuf, admin_url: &str, token: Option<String>) -> Result<()> {
+    anchor_working_dir(config_path);
+
     let raw_toml = std::fs::read_to_string(config_path)
         .with_context(|| format!("Unable to read '{}'", config_path.display()))?;
-    let cfg: VinnetouConfig = toml::from_str(&raw_toml)?;
+    let cfg = VinnetouConfig::load_from_file(config_path)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let report = validate_config(&cfg);
     if !report.is_valid() {
         eprintln!("{}", report.format_pretty(true));
         bail!("Aborting reload due to invalid config");
     }
 
-    let host_port = admin_url
+    let effective_admin = if admin_url == "http://127.0.0.1:9090" {
+        cfg.admin_ui.bind_addr.clone()
+    } else {
+        admin_url.to_string()
+    };
+    let effective_token = token.or_else(|| cfg.admin_ui.auth_token.clone());
+
+    let host_port_raw = effective_admin
         .strip_prefix("http://")
-        .unwrap_or(admin_url)
+        .unwrap_or(&effective_admin)
         .trim_end_matches('/');
-    let body = serde_json::to_vec(&serde_json::json!({ "raw_toml": raw_toml }))?;
+    let host_port = match host_port_raw.parse::<std::net::SocketAddr>() {
+        Ok(mut addr) => {
+            if addr.ip().is_unspecified() {
+                let loopback = if addr.is_ipv6() {
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+                } else {
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                };
+                addr.set_ip(loopback);
+            }
+            addr.to_string()
+        }
+        Err(_) => host_port_raw.to_string(),
+    };
+
+    let payload = if cfg.server.includes.is_empty() {
+        serde_json::json!({ "raw_toml": raw_toml })
+    } else {
+        serde_json::json!({ "config": cfg })
+    };
+    let body = serde_json::to_vec(&payload)?;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect(host_port)
+    let mut stream = tokio::net::TcpStream::connect(&host_port)
         .await
         .with_context(|| format!("Could not connect to running Admin UI at {host_port}"))?;
     let mut req = format!(
         "PUT /api/v1/config HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
-    if let Some(tok) = token {
+    if let Some(tok) = effective_token {
         req.push_str(&format!("X-Vinnetou-Token: {tok}\r\n"));
     }
     req.push_str("\r\n");
@@ -648,7 +678,11 @@ async fn cmd_reload(config_path: &PathBuf, admin_url: &str, token: Option<String
 
     let mut resp = Vec::new();
     stream.read_to_end(&mut resp).await?;
-    println!("{}", String::from_utf8_lossy(&resp));
+    let resp_str = String::from_utf8_lossy(&resp);
+    if !resp_str.starts_with("HTTP/1.1 200") && !resp_str.starts_with("HTTP/1.0 200") {
+        bail!("Hot-reload failed:\n{resp_str}");
+    }
+    println!("{resp_str}");
     Ok(())
 }
 

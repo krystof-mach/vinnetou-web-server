@@ -1658,7 +1658,7 @@
       "type": "string"
     },
     "VirtualHostConfig": {
-      "description": "Virtual Host definition (name-based and IP-based).",
+      "description": "Virtual Host definition (name-based, IP-based, and port-based).",
       "properties": {
         "allow_directory_overrides": {
           "default": true,
@@ -1717,6 +1717,15 @@
           },
           "type": "array"
         },
+        "https_ports": {
+          "default": [],
+          "items": {
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
         "id": {
           "default": "default",
           "type": "string"
@@ -1735,6 +1744,15 @@
           "default": [],
           "items": {
             "type": "string"
+          },
+          "type": "array"
+        },
+        "ports": {
+          "default": [],
+          "items": {
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": "integer"
           },
           "type": "array"
         },
@@ -2076,12 +2094,14 @@
           ],
           "error_pages": {},
           "headers": [],
+          "https_ports": [],
           "id": "default",
           "index_files": [
             "index.html",
             "index.htm"
           ],
           "listen_ips": [],
+          "ports": [],
           "rewrites": [],
           "root_dir": "./public",
           "routes": [],

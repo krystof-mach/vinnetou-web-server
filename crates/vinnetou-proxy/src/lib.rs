@@ -11,7 +11,8 @@ pub use balancer::{
 pub use fastcgi::{
     build_fastcgi_request_stream, decode_fastcgi_records, encode_fastcgi_name_value,
     encode_fastcgi_record, encode_scgi_request, encode_uwsgi_packet, execute_fastcgi,
-    execute_scgi, execute_uwsgi, parse_cgi_stdout_to_response, FastCgiOutput,
+    execute_scgi, execute_uwsgi, forward_fastcgi_request, parse_cgi_stdout_to_response,
+    FastCgiOutput,
 };
 pub use http_proxy::{
     forward_http_request, is_websocket_upgrade, parse_http1_response, tunnel_websocket,
@@ -116,5 +117,122 @@ mod tests {
         assert_eq!(uwsgi[0], 0);
         assert_eq!(uwsgi[3], 0);
         assert!(uwsgi.ends_with(b"xyz"));
+    }
+
+    #[tokio::test]
+    async fn fastcgi_healthcheck_does_not_probe_http_and_keeps_backend_healthy() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use vinnetou_config::{RouteConfig, RouteHandlerConfig, UpstreamProtocol, VirtualHostConfig};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let saw_http_probe = Arc::new(AtomicBool::new(false));
+        let saw_http_clone = Arc::clone(&saw_http_probe);
+
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let flag = Arc::clone(&saw_http_clone);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    if let Ok(n) = tokio::time::timeout(
+                        std::time::Duration::from_millis(300),
+                        sock.read(&mut buf),
+                    )
+                    .await
+                    .unwrap_or(Ok(0))
+                    {
+                        if n > 0 && buf[..n].starts_with(b"GET ") {
+                            flag.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        if n > 0 && buf[0] == fastcgi::FCGI_VERSION_1 {
+                            let mut resp = Vec::new();
+                            resp.extend_from_slice(&encode_fastcgi_record(
+                                fastcgi::FCGI_STDOUT,
+                                1,
+                                b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nfcgi-ok",
+                            ));
+                            resp.extend_from_slice(&encode_fastcgi_record(
+                                fastcgi::FCGI_END_REQUEST,
+                                1,
+                                &[0; 8],
+                            ));
+                            let _ = sock.write_all(&resp).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let pool_cfg = UpstreamPoolConfig {
+            name: "php_fpm".into(),
+            protocol: UpstreamProtocol::FastCgi,
+            servers: vec![BackendServerConfig {
+                address: addr.to_string(),
+                weight: 1,
+                enabled: true,
+            }],
+            health_check: HealthCheckConfig {
+                enabled: true,
+                path: "/healthz".into(),
+                interval_secs: 1,
+                timeout_ms: 500,
+                unhealthy_threshold: 1,
+                healthy_threshold: 1,
+            },
+            ..UpstreamPoolConfig::default()
+        };
+
+        // Also verify BalancerRegistry::new_with_vhosts forces FastCgi protocol when referenced
+        // by a FastCgi route even if the user left protocol as default Http1.
+        let mut default_proto_cfg = pool_cfg.clone();
+        default_proto_cfg.protocol = UpstreamProtocol::Http1;
+        let vhosts = vec![VirtualHostConfig {
+            id: "php".into(),
+            routes: vec![RouteConfig {
+                path: "*.php".into(),
+                methods: Vec::new(),
+                handler: RouteHandlerConfig::FastCgi {
+                    upstream: "php_fpm".into(),
+                    document_root: None,
+                    index_script: Some("index.php".into()),
+                },
+                rewrites: Vec::new(),
+                headers: Vec::new(),
+                security: None,
+                lua_script: None,
+            }],
+            ..VirtualHostConfig::default()
+        }];
+
+        let registry = BalancerRegistry::new_with_vhosts(&[default_proto_cfg], &vhosts);
+        let pool = registry.get("php_fpm").unwrap();
+        for _ in 0..3 {
+            pool.run_health_checks_once().await;
+            assert!(pool.nodes()[0].is_healthy());
+        }
+        assert!(!saw_http_probe.load(Ordering::SeqCst));
+
+        let mut params = BTreeMap::new();
+        params.insert("REQUEST_METHOD".into(), "GET".into());
+        let resp = forward_fastcgi_request(
+            &registry,
+            "php_fpm",
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            &params,
+            b"",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"fcgi-ok");
+
+        srv_task.abort();
     }
 }

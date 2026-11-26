@@ -681,6 +681,7 @@
           <div><label>Requests / Second</label><input type="number" id="rl-rps" onchange="cfgSet('security.rate_limiting.requests_per_second',Number(this.value))" /></div>
           <div><label>Burst Capacity</label><input type="number" id="rl-burst" onchange="cfgSet('security.rate_limiting.burst',Number(this.value))" /></div>
           <div><label>Max Concurrent / IP</label><input type="number" id="rl-conn" onchange="cfgSet('security.rate_limiting.max_concurrent_per_ip',Number(this.value))" /></div>
+          <div><label>Exempt CIDRs (comma-separated)</label><input type="text" class="mono" id="rl-exempt" onchange="cfgSet('security.rate_limiting.exempt_cidrs',this.value.split(',').map(s=>s.trim()).filter(Boolean))" /></div>
         </div>
       </div>
 
@@ -1037,6 +1038,7 @@ function bindQuickForms() {
   document.getElementById("rl-rps").value = s.rate_limiting?.requests_per_second || 100;
   document.getElementById("rl-burst").value = s.rate_limiting?.burst || 200;
   document.getElementById("rl-conn").value = s.rate_limiting?.max_concurrent_per_ip || 128;
+  document.getElementById("rl-exempt").value = (s.rate_limiting?.exempt_cidrs || []).join(", ");
   document.getElementById("waf-mode").value = s.waf?.mode || "standard";
   document.getElementById("waf-sqli").checked = !!s.waf?.sqli;
   document.getElementById("waf-xss").checked = !!s.waf?.xss;
@@ -1081,6 +1083,8 @@ function renderVhostsAndUpstreams() {
       <div class="row">
         <div><label>ID</label><input type="text" class="mono" value="${vh.id}" onchange="state.config.vhosts[${i}].id=this.value" /></div>
         <div><label>Domains (comma-separated)</label><input type="text" class="mono" value="${(vh.domains||[]).join(', ')}" onchange="state.config.vhosts[${i}].domains=this.value.split(',').map(s=>s.trim()).filter(Boolean)" /></div>
+        <div><label>HTTP Ports (comma-separated)</label><input type="text" class="mono" placeholder="global" value="${(vh.ports||[]).join(', ')}" onchange="state.config.vhosts[${i}].ports=this.value.split(',').map(s=>Number(s.trim())).filter(n=>Number.isInteger(n)&&n>0&&n<=65535)" /></div>
+        <div><label>HTTPS Ports (comma-separated)</label><input type="text" class="mono" placeholder="global" value="${(vh.https_ports||[]).join(', ')}" onchange="state.config.vhosts[${i}].https_ports=this.value.split(',').map(s=>Number(s.trim())).filter(n=>Number.isInteger(n)&&n>0&&n<=65535)" /></div>
         <div><label>Document Root</label><input type="text" class="mono" value="${vh.root_dir||''}" onchange="state.config.vhosts[${i}].root_dir=this.value||null" /></div>
         <div><label>Routing Summary</label><input type="text" readonly value="${(vh.routes||[]).length} route(s), ${(vh.rewrites||[]).length} rewrite(s)" /></div>
       </div>
@@ -1109,6 +1113,9 @@ function addDefaultVhost() {
   state.config.vhosts.push({
     id: "site_" + (state.config.vhosts.length + 1),
     domains: ["site.local"],
+    listen_ips: [],
+    ports: [],
+    https_ports: [],
     root_dir: "./public",
     index_files: ["index.html"],
     autoindex: { enabled: false, format: "html", show_hidden: false },

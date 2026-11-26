@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 //! Native FastCGI 1.0, SCGI, and uWSGI client protocol encoders, decoders, and async transport.
 
+use crate::balancer::{BalancerRegistry, UpstreamPoolRuntime};
 use crate::http_proxy::ProxiedResponse;
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -194,10 +196,106 @@ pub async fn execute_fastcgi(
     body: &[u8],
     timeout: Duration,
 ) -> Result<ProxiedResponse> {
+    let clean_addr = addr.strip_prefix("fcgi://").unwrap_or(addr);
     let payload = build_fastcgi_request_stream(1, params, body);
-    let raw = send_and_read_all(addr, &payload, timeout).await?;
+    let raw = send_and_read_all(clean_addr, &payload, timeout).await?;
     let decoded = decode_fastcgi_records(&raw)?;
     Ok(parse_cgi_stdout_to_response(&decoded.stdout))
+}
+
+/// Forwards a FastCGI request through a load-balanced upstream pool (with retries and circuit breaking)
+/// or directly to a `host:port` target.
+pub async fn forward_fastcgi_request(
+    registry: &BalancerRegistry,
+    upstream_or_addr: &str,
+    client_ip: IpAddr,
+    params: &BTreeMap<String, String>,
+    body: &[u8],
+) -> Result<ProxiedResponse> {
+    if let Some(pool) = registry.get(upstream_or_addr) {
+        return forward_fastcgi_via_pool(&pool, client_ip, params, body).await;
+    }
+    execute_fastcgi(
+        upstream_or_addr,
+        params,
+        body,
+        Duration::from_secs(15),
+    )
+    .await
+}
+
+async fn forward_fastcgi_via_pool(
+    pool: &UpstreamPoolRuntime,
+    client_ip: IpAddr,
+    params: &BTreeMap<String, String>,
+    body: &[u8],
+) -> Result<ProxiedResponse> {
+    let max_attempts = (pool.config.retries as usize) + 1;
+    let connect_timeout = Duration::from_millis(pool.config.connect_timeout_ms.max(100));
+    let req_timeout = Duration::from_millis(pool.config.request_timeout_ms.max(500));
+    let mut excluded = Vec::new();
+    let mut last_err = VinnetouError::Proxy(format!(
+        "No healthy FastCGI backends available in pool '{}'",
+        pool.config.name
+    ));
+
+    for _attempt in 0..max_attempts {
+        let Some(lease) = pool.select_backend(client_ip, &excluded) else {
+            break;
+        };
+        excluded.push(lease.index);
+
+        let clean_addr = lease
+            .node
+            .address
+            .strip_prefix("fcgi://")
+            .unwrap_or(&lease.node.address);
+        let payload = build_fastcgi_request_stream(1, params, body);
+        let res = async {
+            let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(clean_addr))
+                .await
+                .map_err(|_| VinnetouError::Proxy(format!("FastCGI connect timeout to {clean_addr}")))?
+                .map_err(|e| VinnetouError::Proxy(format!("FastCGI connect to {clean_addr} failed: {e}")))?;
+
+            let raw = tokio::time::timeout(req_timeout, async {
+                stream.write_all(&payload).await?;
+                let mut out = Vec::with_capacity(4096);
+                stream.read_to_end(&mut out).await?;
+                Ok::<Vec<u8>, VinnetouError>(out)
+            })
+            .await
+            .map_err(|_| VinnetouError::Proxy(format!("FastCGI request to {clean_addr} timed out")))??;
+
+            let decoded = decode_fastcgi_records(&raw)?;
+            Ok::<ProxiedResponse, VinnetouError>(parse_cgi_stdout_to_response(&decoded.stdout))
+        }
+        .await;
+
+        match res {
+            Ok(resp) => {
+                if resp.status >= 500 {
+                    lease.node.record_failure(
+                        pool.config.circuit_breaker.failure_threshold,
+                        pool.config.circuit_breaker.enabled,
+                    );
+                } else {
+                    lease
+                        .node
+                        .record_success(pool.config.health_check.healthy_threshold);
+                }
+                return Ok(resp);
+            }
+            Err(err) => {
+                lease.node.record_failure(
+                    pool.config.circuit_breaker.failure_threshold,
+                    pool.config.circuit_breaker.enabled,
+                );
+                last_err = err;
+            }
+        }
+    }
+
+    Err(last_err)
 }
 
 /// Encodes an SCGI netstring request (`<len>:<k>\0<v>\0...,<body>`).

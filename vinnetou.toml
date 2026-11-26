@@ -91,6 +91,9 @@ enabled = false
 [[vhosts]]
 id = "default"
 domains = ["localhost", "127.0.0.1"]
+# Optional per-vhost ports (omit to use global server.listen / server.https_listen)
+# ports = [8081]
+# https_ports = [8444]
 root_dir = "./public"
 index_files = ["index.html", "index.htm"]
 allow_directory_overrides = true
@@ -119,6 +122,20 @@ type = "respond"
 status = 200
 body = "{\"status\":\"ok\",\"server\":\"vinnetou\"}"
 content_type = "application/json"
+
+# Optional PHP-FPM FastCGI example (see also examples/php-fpm-vinnetou.toml):
+# [[upstreams]]
+# name = "php_fpm"
+# protocol = "fast_cgi"
+# servers = [{ address = "127.0.0.1:9000", weight = 1, enabled = true }]
+#
+# [[vhosts.routes]]
+# path = "*.php"
+# [vhosts.routes.handler]
+# type = "fast_cgi"
+# upstream = "php_fpm"
+# document_root = "./public"
+# index_script = "index.php"
 
 [observability.access_log]
 enabled = true

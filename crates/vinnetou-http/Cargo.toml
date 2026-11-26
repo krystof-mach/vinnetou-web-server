@@ -26,6 +26,7 @@ parking_lot = { workspace = true }
 matchit = { workspace = true }
 regex = { workspace = true }
 notify = { workspace = true }
+glob = { workspace = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }
 ruzstd = { workspace = true }
@@ -40,6 +41,9 @@ tracing = { workspace = true }
 [dev-dependencies]
 tempfile = "3.14"
 criterion = { version = "0.5", default-features = false }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+rustls-rustcrypto = { workspace = true }
 
 [[bench]]
 name = "router_waf_bench"

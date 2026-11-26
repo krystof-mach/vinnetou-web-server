@@ -163,4 +163,74 @@ Require ip 10.0.0.0/8
         assert!(ov.autoindex.unwrap().enabled);
         assert!(ov.security.unwrap().auth.unwrap().ip_allowlist.contains(&"10.0.0.0/8".to_string()));
     }
+
+    #[test]
+    fn per_vhost_ports_deserialize_validate_and_schema() {
+        let toml_src = r#"
+[server]
+listen = "0.0.0.0:8080"
+https_listen = "0.0.0.0:8443"
+
+[tls]
+mode = "local"
+
+[[vhosts]]
+id = "site_a"
+domains = ["app.local"]
+ports = [8081]
+https_ports = [8444]
+
+[[vhosts]]
+id = "site_b"
+domains = ["app.local"]
+port = 8082
+https_port = 8445
+
+[[vhosts]]
+id = "site_c"
+domains = ["other.local"]
+ports = [8081]
+"#;
+        let cfg: VinnetouConfig = toml::from_str(toml_src).unwrap();
+        assert_eq!(cfg.vhosts[0].ports, vec![8081]);
+        assert_eq!(cfg.vhosts[0].https_ports, vec![8444]);
+        assert_eq!(cfg.vhosts[1].ports, vec![8082]);
+        assert_eq!(cfg.vhosts[1].https_ports, vec![8445]);
+
+        let report = validate_config(&cfg);
+        assert!(report.is_valid(), "{}", report.format_pretty(false));
+
+        let schema = generate_full_json_schema(&[]);
+        let schema_str = serde_json::to_string(&schema).unwrap();
+        assert!(schema_str.contains("\"ports\""));
+        assert!(schema_str.contains("\"https_ports\""));
+
+        // Duplicate domain on same port -> E051 error
+        let mut dup_cfg = cfg.clone();
+        dup_cfg.vhosts[1].ports = vec![8081];
+        let dup_rep = validate_config(&dup_cfg);
+        assert!(!dup_rep.is_valid());
+        assert!(dup_rep.format_pretty(false).contains("E051"));
+
+        // Port 0 -> E056 error
+        let mut zero_cfg = cfg.clone();
+        zero_cfg.vhosts[0].ports = vec![0];
+        let zero_rep = validate_config(&zero_cfg);
+        assert!(!zero_rep.is_valid());
+        assert!(zero_rep.format_pretty(false).contains("E056"));
+
+        // HTTP/HTTPS port collision -> E058 error
+        let mut coll_cfg = cfg.clone();
+        coll_cfg.vhosts[0].https_ports = vec![8081];
+        let coll_rep = validate_config(&coll_cfg);
+        assert!(!coll_rep.is_valid());
+        assert!(coll_rep.format_pretty(false).contains("E058"));
+
+        // HTTPS ports with tls.mode = "off" -> E059 error
+        let mut off_cfg = cfg;
+        off_cfg.tls.mode = TlsMode::Off;
+        let off_rep = validate_config(&off_cfg);
+        assert!(!off_rep.is_valid());
+        assert!(off_rep.format_pretty(false).contains("E059"));
+    }
 }

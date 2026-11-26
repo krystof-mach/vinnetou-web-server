@@ -1,0 +1,45 @@
+# Example Vinnetou configuration for PHP-FPM via FastCGI + static assets + per-vhost ports
+
+[server]
+listen = "0.0.0.0:8080"
+https_listen = "0.0.0.0:8443"
+
+[tls]
+mode = "local"
+
+[[upstreams]]
+name = "php_fpm"
+protocol = "fast_cgi"
+strategy = "round_robin"
+retries = 1
+connect_timeout_ms = 2000
+request_timeout_ms = 30000
+
+[[upstreams.servers]]
+address = "127.0.0.1:9000"
+weight = 1
+enabled = true
+
+[upstreams.health_check]
+enabled = true
+interval_secs = 10
+timeout_ms = 1500
+unhealthy_threshold = 3
+healthy_threshold = 2
+
+[[vhosts]]
+id = "php-app"
+domains = ["php-test.local"]
+ports = [8082]
+https_ports = [8445]
+root_dir = "/var/www/php-app"
+index_files = ["index.php", "index.html"]
+
+[[vhosts.routes]]
+path = "*.php"
+
+[vhosts.routes.handler]
+type = "fast_cgi"
+upstream = "php_fpm"
+document_root = "/var/www/php-app"
+index_script = "index.php"
