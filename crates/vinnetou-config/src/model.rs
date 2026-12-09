@@ -82,7 +82,14 @@ impl VinnetouConfig {
         })?;
 
         let base_dir = path_ref.parent().unwrap_or_else(|| Path::new("."));
-        let include_globs = cfg.server.includes.clone();
+        cfg.expand_includes(base_dir)?;
+
+        Ok(cfg)
+    }
+
+    /// Expands any `server.includes` glob patterns relative to `base_dir`.
+    pub fn expand_includes(&mut self, base_dir: &Path) -> Result<()> {
+        let include_globs = self.server.includes.clone();
         for pattern in include_globs {
             let full_pattern = if Path::new(&pattern).is_absolute() {
                 pattern
@@ -103,14 +110,13 @@ impl VinnetouConfig {
                             inc_path.display()
                         ))
                     })?;
-                    cfg.vhosts.extend(partial.vhosts);
-                    cfg.upstreams.extend(partial.upstreams);
-                    cfg.plugins.extend(partial.plugins);
+                    self.vhosts.extend(partial.vhosts);
+                    self.upstreams.extend(partial.upstreams);
+                    self.plugins.extend(partial.plugins);
                 }
             }
         }
-
-        Ok(cfg)
+        Ok(())
     }
 
     /// Serializes configuration to pretty TOML.
@@ -145,6 +151,10 @@ pub struct ServerSection {
     pub trusted_proxies: Vec<String>,
     #[serde(default = "default_real_ip_header")]
     pub real_ip_header: String,
+    #[serde(default = "default_true")]
+    pub bind_unused_global_ports: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_file: Option<String>,
 }
 
 fn default_real_ip_header() -> String {
@@ -165,6 +175,8 @@ impl Default for ServerSection {
             includes: Vec::new(),
             trusted_proxies: Vec::new(),
             real_ip_header: default_real_ip_header(),
+            bind_unused_global_ports: true,
+            pid_file: None,
         }
     }
 }
@@ -478,6 +490,7 @@ pub struct SecurityHeadersConfig {
     pub referrer_policy: Option<String>,
     pub strict_transport_security: bool,
     pub content_security_policy: Option<String>,
+    pub permissions_policy: Option<String>,
     pub server_banner_masking: bool,
     pub custom_server_banner: Option<String>,
 }
@@ -491,6 +504,7 @@ impl Default for SecurityHeadersConfig {
             referrer_policy: Some("strict-origin-when-cross-origin".to_string()),
             strict_transport_security: true,
             content_security_policy: None,
+            permissions_policy: None,
             server_banner_masking: true,
             custom_server_banner: None,
         }
@@ -515,7 +529,7 @@ impl Default for RateLimitConfig {
             requests_per_second: 100,
             burst: 200,
             max_concurrent_per_ip: 128,
-            exempt_cidrs: vec!["127.0.0.1/32".into(), "::1/128".into()],
+            exempt_cidrs: vec!["127.0.0.0/8".into(), "::1/128".into()],
         }
     }
 }
@@ -602,6 +616,29 @@ fn default_forward_auth_timeout() -> u64 {
     3000
 }
 
+/// Out-of-the-box PHP runtime configuration for a Virtual Host (`[vhosts.php]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PhpConfig {
+    pub enabled: bool,
+    pub fastcgi_addr: Option<String>,
+    pub binary_path: Option<String>,
+    pub workers: u16,
+    pub index_script: String,
+}
+
+impl Default for PhpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            fastcgi_addr: None,
+            binary_path: None,
+            workers: 4,
+            index_script: "index.php".to_string(),
+        }
+    }
+}
+
 /// Virtual Host definition (name-based, IP-based, and port-based).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -620,6 +657,7 @@ pub struct VirtualHostConfig {
     pub immutable_assets: bool,
     pub autoindex: AutoIndexConfig,
     pub compression: CompressionConfig,
+    pub php: PhpConfig,
     pub allow_directory_overrides: bool,
     pub tls: Option<TlsSection>,
     pub security: Option<SecurityOverrideConfig>,
@@ -771,6 +809,18 @@ impl VirtualHostConfig {
     }
 }
 
+/// Platform-standard default web document root (`/srv/www/vinnetou` on Linux, `./public` elsewhere).
+pub fn default_web_root() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "/srv/www/vinnetou"
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "./public"
+    }
+}
+
 impl Default for VirtualHostConfig {
     fn default() -> Self {
         Self {
@@ -779,13 +829,14 @@ impl Default for VirtualHostConfig {
             listen_ips: Vec::new(),
             ports: Vec::new(),
             https_ports: Vec::new(),
-            root_dir: Some("./public".to_string()),
+            root_dir: Some(default_web_root().to_string()),
             index_files: vec!["index.html".to_string(), "index.htm".to_string()],
             try_files: Vec::new(),
             static_max_age_secs: None,
             immutable_assets: false,
             autoindex: AutoIndexConfig::default(),
             compression: CompressionConfig::default(),
+            php: PhpConfig::default(),
             allow_directory_overrides: true,
             tls: None,
             security: None,
@@ -1160,12 +1211,25 @@ impl Default for ErrorLogConfig {
     }
 }
 
+/// Listener scope for the Prometheus `/metrics` endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PrometheusListenScope {
+    #[default]
+    Admin,
+    Public,
+}
+
 /// Prometheus `/metrics` endpoint settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct PrometheusConfig {
     pub enabled: bool,
     pub path: String,
+    pub listen: PrometheusListenScope,
+    pub allow_ips: Vec<String>,
+    pub require_auth: bool,
+    pub auth_token: Option<String>,
 }
 
 impl Default for PrometheusConfig {
@@ -1173,6 +1237,10 @@ impl Default for PrometheusConfig {
         Self {
             enabled: true,
             path: "/metrics".to_string(),
+            listen: PrometheusListenScope::Admin,
+            allow_ips: Vec::new(),
+            require_auth: false,
+            auth_token: None,
         }
     }
 }

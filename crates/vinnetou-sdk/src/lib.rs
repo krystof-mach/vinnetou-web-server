@@ -38,6 +38,7 @@ pub enum HookStage {
     OnResponseHeaders,
     OnResponseBody,
     OnAccessLog,
+    OnUninstall,
 }
 
 /// Licensing tier declared by a plugin package.

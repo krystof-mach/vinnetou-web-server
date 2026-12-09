@@ -11,10 +11,10 @@ pub mod writer;
 pub use apache_migrator::{
     migrate_apache_config, parse_htaccess_overrides, MigrationResult, MigrationWarning,
 };
-pub use model::*;
+pub use model::{default_web_root, *};
 pub use schema::{generate_config_schema, generate_full_json_schema};
 pub use validator::{is_valid_cidr_or_ip, validate_config, ConfigDiagnostic, DiagnosticSeverity, ValidationReport};
-pub use writer::{save_config_atomically, update_toml_preserving_comments};
+pub use writer::{save_config_atomically, update_toml_preserving_comments, write_raw_atomically};
 
 #[cfg(test)]
 mod tests {
@@ -232,5 +232,57 @@ ports = [8081]
         let off_rep = validate_config(&off_cfg);
         assert!(!off_rep.is_valid());
         assert!(off_rep.format_pretty(false).contains("E059"));
+    }
+
+    #[test]
+    fn validator_warns_unmapped_global_ports_php_index_without_handler_and_public_metrics() {
+        let mut cfg = VinnetouConfig::default();
+        cfg.vhosts[0].ports = vec![8091];
+        cfg.vhosts[0].https_ports = vec![8445];
+        cfg.vhosts[0].index_files = vec!["index.php".into(), "index.html".into()];
+        cfg.observability.prometheus.listen = PrometheusListenScope::Public;
+
+        let rep = validate_config(&cfg);
+        assert!(rep.is_valid());
+        let txt = rep.format_pretty(false);
+        assert!(txt.contains("W062"), "{txt}");
+        assert!(txt.contains("W063"), "{txt}");
+        assert!(txt.contains("W064"), "{txt}");
+
+        // Enabling php.enabled + bind_unused_global_ports = false + admin metrics resolves all 3 warnings
+        cfg.vhosts[0].php.enabled = true;
+        cfg.server.bind_unused_global_ports = false;
+        cfg.observability.prometheus.listen = PrometheusListenScope::Admin;
+        let clean_rep = validate_config(&cfg);
+        assert!(clean_rep.is_valid());
+        assert_eq!(clean_rep.warning_count(), 0, "{}", clean_rep.format_pretty(false));
+    }
+
+    #[test]
+    fn validator_rejects_unix_socket_exceeding_sun_len_and_invalid_dual_bind_addr() {
+        let mut cfg = VinnetouConfig::default();
+        cfg.admin_ui.enabled = true;
+        cfg.admin_ui.bind_addr = "127.0.0.1:9090".into();
+        cfg.admin_ui.unix_socket = Some(format!("/tmp/{}.sock", "a".repeat(120)));
+
+        let report = validate_config(&cfg);
+        assert!(!report.is_valid());
+        let txt = report.format_pretty(false);
+        assert!(txt.contains("E013"), "{txt}");
+
+        let mut bad_dual = VinnetouConfig::default();
+        bad_dual.admin_ui.enabled = true;
+        bad_dual.admin_ui.unix_socket = Some("/run/vinnetou/admin.sock".into());
+        bad_dual.admin_ui.bind_addr = "not_a_socket".into();
+        let dual_rep = validate_config(&bad_dual);
+        assert!(!dual_rep.is_valid());
+        assert!(dual_rep.format_pretty(false).contains("E011"));
+
+        let mut unix_only = VinnetouConfig::default();
+        unix_only.admin_ui.enabled = true;
+        unix_only.admin_ui.unix_socket = Some("/run/vinnetou/admin.sock".into());
+        unix_only.admin_ui.bind_addr = "unix".into();
+        let ok_rep = validate_config(&unix_only);
+        assert!(ok_rep.is_valid(), "{}", ok_rep.format_pretty(false));
     }
 }

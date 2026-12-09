@@ -10,6 +10,7 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use vinnetou_config::PluginEntryConfig;
@@ -51,6 +52,14 @@ pub struct PluginSummary {
     pub signature_verified: bool,
     pub source_path: Option<String>,
     pub settings_schema: Option<Value>,
+}
+
+/// Result returned by `PluginManager::authorize_uninstall` for external uninstall-guard modules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UninstallAuthDecision {
+    Allowed,
+    Denied { status: u16, reason: String },
+    ImmediateResponse { status: u16, body: Vec<u8> },
 }
 
 /// Lock-free plugin registry enabling zero-downtime `.vpkg`, `.wasm`, and `.lua` hot-swaps.
@@ -273,6 +282,82 @@ impl PluginManager {
     #[inline]
     pub fn has_enabled_plugins(&self) -> bool {
         self.plugins.load().iter().any(|p| p.enabled)
+    }
+
+    /// Returns the ID of the first enabled plugin explicitly subscribing to `HookStage::OnUninstall`.
+    pub fn uninstall_lock_module(&self) -> Option<String> {
+        self.plugins.load().iter().find_map(|p| {
+            if p.enabled && p.manifest.hooks.contains(&HookStage::OnUninstall) {
+                Some(p.manifest.id.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Executes any enabled plugin explicitly subscribing to `HookStage::OnUninstall`.
+    /// Passes an optional password in `x-vinnetou-uninstall-password` header so an external
+    /// `.vpkg` (Wasm or Lua) module can lock uninstallation behind a password with zero core bloat.
+    pub fn authorize_uninstall(
+        &self,
+        password: Option<&str>,
+        request_headers: &BTreeMap<String, String>,
+    ) -> Result<UninstallAuthDecision> {
+        let list = self.plugins.load();
+        let mut req = HttpRequestContext::new("POST", "/api/v1/uninstall", "localhost");
+        for (k, v) in request_headers {
+            req.headers.insert(k.to_ascii_lowercase(), v.clone());
+        }
+        if let Some(pw) = password {
+            if !pw.is_empty() {
+                req.headers
+                    .insert("x-vinnetou-uninstall-password".to_string(), pw.to_string());
+            }
+        }
+        req.metadata
+            .insert("uninstall_guard".to_string(), "true".to_string());
+
+        for plugin in list.iter() {
+            if !plugin.enabled || !plugin.manifest.hooks.contains(&HookStage::OnUninstall) {
+                continue;
+            }
+            self.telemetry
+                .plugin_invocations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+            let decision = match &plugin.backend {
+                LoadedPluginBackend::Wasm(wasm) => {
+                    wasm.execute_hook(HookStage::OnUninstall, &req, None)?
+                }
+                LoadedPluginBackend::Lua(lua) => {
+                    lua.execute_hook(HookStage::OnUninstall, &req, None)?
+                }
+            };
+
+            match decision {
+                HookDecision::Continue => {}
+                HookDecision::ModifiedRequest(new_req) => {
+                    req = new_req;
+                }
+                HookDecision::ModifiedResponse(_) => {}
+                HookDecision::ImmediateResponse(resp) => {
+                    return Ok(UninstallAuthDecision::ImmediateResponse {
+                        status: resp.status,
+                        body: resp.body,
+                    });
+                }
+                HookDecision::Redirect { location, .. } => {
+                    return Ok(UninstallAuthDecision::Denied {
+                        status: 403,
+                        reason: format!("Uninstall blocked by module ({location})"),
+                    });
+                }
+                HookDecision::Deny { status, reason } => {
+                    return Ok(UninstallAuthDecision::Denied { status, reason });
+                }
+            }
+        }
+        Ok(UninstallAuthDecision::Allowed)
     }
 
     /// Returns `(plugin_id, settings_schema)` pairs for dynamic injection into `vinnetou-config` & `vinnetou-ui`.

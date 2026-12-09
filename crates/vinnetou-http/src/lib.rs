@@ -9,9 +9,13 @@ pub mod router;
 pub mod server;
 pub mod static_files;
 
-pub use cache::{CachedDynamicResponse, CachedStaticAsset, EdgeMicroCache, StaticAssetCache};
+pub use cache::{
+    CachedDynamicResponse, CachedEncodingVariant, CachedStaticAsset, EdgeMicroCache,
+    StaticAssetCache,
+};
 pub use compression::{
-    compress_bytes, decompress_zstd, encode_zstd_raw_frame, negotiate_encoding, ContentEncoding,
+    compress_bytes, decompress_zstd, encode_zstd_compressed_frame, encode_zstd_raw_frame,
+    negotiate_encoding, negotiate_encodings_ordered, ContentEncoding, EncodingList,
 };
 pub use htaccess_cache::{CompiledDirectoryRules, DirectoryOverrideCache};
 pub use router::{
@@ -19,11 +23,12 @@ pub use router::{
     RouteMatch, RouterTable,
 };
 pub use server::{
-    loopback_ip, AccessLogEntry, BytesHttpServerResponse, HttpServerResponse, VinnetouRuntimeState,
-    VinnetouServer,
+    loopback_ip, AccessLogEntry, BytesHttpServerResponse, HttpServerResponse, RawHttp1FastOutcome,
+    VinnetouRuntimeState, VinnetouServer,
 };
 pub use static_files::{
-    safe_resolve_path, serve_static_fast, serve_static_path, FastStaticResponse, StaticResponse,
+    is_blocked_script_source, safe_resolve_path, serve_static_fast, serve_static_path,
+    FastStaticResponse, StaticResponse,
 };
 
 #[cfg(test)]
@@ -1161,5 +1166,938 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = handle.await;
         mock_up.abort();
+    }
+
+    async fn send_http_raw_bytes(port: u16, request_bytes: &[u8]) -> (String, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream.write_all(request_bytes).await.unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&resp[..split]).to_ascii_lowercase();
+        let body = resp[split + 4..].to_vec();
+        (head, body)
+    }
+
+    #[tokio::test]
+    async fn compression_middleware_compresses_1487b_static_and_dynamic_for_br_zstd_gzip() {
+        use std::io::Read;
+
+        let dir = tempdir().unwrap();
+        let pub_dir = dir.path().join("comp");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+
+        // Build exact 1487-byte compressible static HTML payload
+        let mut html = String::from("<!doctype html><html><body>");
+        while html.len() < 1480 {
+            html.push_str("<p>Vinnetou compression test paragraph with repeatable text.</p>");
+        }
+        html.truncate(1480);
+        html.push_str("</html>");
+        assert_eq!(html.len(), 1487);
+        std::fs::write(pub_dir.join("page.html"), html.as_bytes()).unwrap();
+
+        let p_http = alloc_free_port();
+        let mut cfg = make_base_test_config(dir.path(), p_http, None);
+        let mut dynamic_json = String::from("{\"items\":[");
+        for i in 0..40 {
+            if i > 0 {
+                dynamic_json.push(',');
+            }
+            dynamic_json.push_str("\"vinnetou-dynamic-json-item\"");
+        }
+        dynamic_json.push_str("]}");
+
+        cfg.vhosts = vec![VirtualHostConfig {
+            id: "comp".into(),
+            domains: vec!["comp.local".into()],
+            ports: vec![p_http],
+            root_dir: Some(pub_dir.to_string_lossy().into_owned()),
+            routes: vec![RouteConfig {
+                path: "/api/big".into(),
+                methods: vec!["GET".into()],
+                handler: RouteHandlerConfig::Respond {
+                    status: 200,
+                    body: dynamic_json.clone(),
+                    content_type: Some("application/json".into()),
+                },
+                rewrites: Vec::new(),
+                headers: Vec::new(),
+                security: None,
+                cors: None,
+                cache_ttl_secs: None,
+                lua_script: None,
+            }],
+            ..VirtualHostConfig::default()
+        }];
+
+        let (_srv, _tel, shutdown_tx, handle) = spawn_test_server(cfg);
+        wait_for_port(p_http).await;
+
+        // 1. Accept-Encoding: br, zstd, gzip on 1487 B static file
+        let (h_auto, b_auto) = send_http_raw_bytes(
+            p_http,
+            b"GET /page.html HTTP/1.1\r\nHost: comp.local\r\nAccept-Encoding: br, zstd, gzip\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(h_auto.starts_with("http/1.1 200"), "{h_auto}");
+        assert!(h_auto.contains("vary: accept-encoding"), "{h_auto}");
+        assert!(h_auto.contains("content-encoding: zstd"), "{h_auto}");
+        assert!(b_auto.len() < 1487, "Expected compressed < 1487, got {}", b_auto.len());
+        assert_eq!(decompress_zstd(&b_auto).unwrap(), html.as_bytes());
+
+        // 2. Accept-Encoding: br
+        let (h_br, b_br) = send_http_raw_bytes(
+            p_http,
+            b"GET /page.html HTTP/1.1\r\nHost: comp.local\r\nAccept-Encoding: br\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(h_br.contains("content-encoding: br"), "{h_br}");
+        assert!(b_br.len() < 1487);
+        let mut br_dec = Vec::new();
+        brotli::Decompressor::new(b_br.as_slice(), 4096)
+            .read_to_end(&mut br_dec)
+            .unwrap();
+        assert_eq!(br_dec, html.as_bytes());
+
+        // 3. Accept-Encoding: gzip
+        let (h_gz, b_gz) = send_http_raw_bytes(
+            p_http,
+            b"GET /page.html HTTP/1.1\r\nHost: comp.local\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(h_gz.contains("content-encoding: gzip"), "{h_gz}");
+        assert!(b_gz.len() < 1487);
+        let mut gz_dec = Vec::new();
+        flate2::read::GzDecoder::new(b_gz.as_slice())
+            .read_to_end(&mut gz_dec)
+            .unwrap();
+        assert_eq!(gz_dec, html.as_bytes());
+
+        // 4. Dynamic route response compression with gzip & br
+        let (hd_gz, bd_gz) = send_http_raw_bytes(
+            p_http,
+            b"GET /api/big HTTP/1.1\r\nHost: comp.local\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(hd_gz.contains("content-encoding: gzip"), "{hd_gz}");
+        assert!(bd_gz.len() < dynamic_json.len());
+        let mut dgz_dec = Vec::new();
+        flate2::read::GzDecoder::new(bd_gz.as_slice())
+            .read_to_end(&mut dgz_dec)
+            .unwrap();
+        assert_eq!(dgz_dec, dynamic_json.as_bytes());
+
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn php_source_leak_blocked_without_handler_and_executes_when_vhost_php_enabled() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use vinnetou_config::PhpConfig;
+        use vinnetou_proxy::fastcgi::{encode_fastcgi_record, FCGI_END_REQUEST, FCGI_STDOUT};
+
+        let dir = tempdir().unwrap();
+        let php_dir = dir.path().join("php");
+        std::fs::create_dir_all(&php_dir).unwrap();
+        std::fs::write(php_dir.join("index.php"), "<?php echo 'SECRET_INDEX'; ?>").unwrap();
+        std::fs::write(php_dir.join("secret.php"), "<?php echo 'SECRET_FILE'; ?>").unwrap();
+
+        let fcgi_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fcgi_addr = fcgi_listener.local_addr().unwrap();
+        let mock_fcgi = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = fcgi_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut tmp = [0u8; 4096];
+                    let _ = sock.read(&mut tmp).await;
+                    let mut wire = encode_fastcgi_record(
+                        FCGI_STDOUT,
+                        1,
+                        b"Status: 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\nPHP_EXECUTED_OK",
+                    );
+                    wire.extend_from_slice(&encode_fastcgi_record(FCGI_END_REQUEST, 1, &[0; 8]));
+                    let _ = sock.write_all(&wire).await;
+                });
+            }
+        });
+
+        let p_blocked = alloc_free_port();
+        let p_enabled = alloc_free_port();
+        let p_global = alloc_free_port();
+        let mut cfg = make_base_test_config(dir.path(), p_global, None);
+        cfg.vhosts = vec![
+            VirtualHostConfig {
+                id: "no_php".into(),
+                domains: vec!["nophp.local".into()],
+                ports: vec![p_blocked],
+                root_dir: Some(php_dir.to_string_lossy().into_owned()),
+                index_files: vec!["index.php".into(), "index.html".into()],
+                ..VirtualHostConfig::default()
+            },
+            VirtualHostConfig {
+                id: "with_php".into(),
+                domains: vec!["withphp.local".into()],
+                ports: vec![p_enabled],
+                root_dir: Some(php_dir.to_string_lossy().into_owned()),
+                index_files: vec!["index.php".into(), "index.html".into()],
+                php: PhpConfig {
+                    enabled: true,
+                    fastcgi_addr: Some(fcgi_addr.to_string()),
+                    ..PhpConfig::default()
+                },
+                ..VirtualHostConfig::default()
+            },
+        ];
+
+        let (_srv, _tel, shutdown_tx, handle) = spawn_test_server(cfg);
+        wait_for_port(p_blocked).await;
+        wait_for_port(p_enabled).await;
+
+        // 1. Without PHP/FastCGI handler, direct .php & directory index.php MUST return 403 and NEVER raw source
+        for req in [
+            b"GET /secret.php HTTP/1.1\r\nHost: nophp.local\r\nConnection: close\r\n\r\n".as_slice(),
+            b"GET /SECRET.PHP HTTP/1.1\r\nHost: nophp.local\r\nConnection: close\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: nophp.local\r\nConnection: close\r\n\r\n".as_slice(),
+        ] {
+            let r = send_http_raw(p_blocked, req).await;
+            assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+            assert!(!r.contains("<?php"), "{r}");
+            assert!(!r.contains("SECRET_"), "{r}");
+            assert!(!r.to_ascii_lowercase().contains("application/octet-stream"), "{r}");
+        }
+
+        // 2. With [vhosts.php] enabled, index.php & secret.php execute seamlessly without manual route rules
+        let r_idx = send_http_raw(
+            p_enabled,
+            b"GET / HTTP/1.1\r\nHost: withphp.local\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_idx.starts_with("HTTP/1.1 200") && r_idx.ends_with("PHP_EXECUTED_OK"), "{r_idx}");
+
+        let r_file = send_http_raw(
+            p_enabled,
+            b"GET /secret.php HTTP/1.1\r\nHost: withphp.local\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_file.starts_with("HTTP/1.1 200") && r_file.ends_with("PHP_EXECUTED_OK"), "{r_file}");
+
+        let r_missing = send_http_raw(
+            p_enabled,
+            b"GET /missing.php HTTP/1.1\r\nHost: withphp.local\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_missing.starts_with("HTTP/1.1 404"), "{r_missing}");
+
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+        mock_fcgi.abort();
+    }
+
+    #[tokio::test]
+    async fn embedded_php_executes_out_of_the_box_without_system_php() {
+        use vinnetou_config::PhpConfig;
+
+        let dir = tempdir().unwrap();
+        let www = dir.path().join("www");
+        std::fs::create_dir_all(&www).unwrap();
+        std::fs::write(
+            www.join("index.php"),
+            "<?php header('X-Embedded-Php: yes'); echo 'OUT_OF_BOX_' . ($_GET['name'] ?? 'none') . '_' . phpversion(); ?>",
+        )
+        .unwrap();
+
+        let p = alloc_free_port();
+        let mut cfg = make_base_test_config(dir.path(), p, None);
+        cfg.vhosts = vec![VirtualHostConfig {
+            id: "emb_php".into(),
+            domains: vec!["embphp.local".into()],
+            ports: vec![p],
+            root_dir: Some(www.to_string_lossy().into_owned()),
+            index_files: vec!["index.php".into(), "index.html".into()],
+            php: PhpConfig {
+                enabled: true,
+                binary_path: Some("embedded".into()),
+                ..PhpConfig::default()
+            },
+            ..VirtualHostConfig::default()
+        }];
+
+        let (_srv, _tel, shutdown_tx, handle) = spawn_test_server(cfg);
+        wait_for_port(p).await;
+
+        let resp = send_http_raw(
+            p,
+            b"GET /index.php?name=Vinnetou HTTP/1.1\r\nHost: embphp.local\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        assert!(
+            resp.to_ascii_lowercase().contains("x-embedded-php: yes"),
+            "{resp}"
+        );
+        assert!(
+            resp.contains("OUT_OF_BOX_Vinnetou_8.3.0-vinnetou-embedded"),
+            "{resp}"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn prometheus_metrics_isolated_from_public_vhosts_by_default() {
+        use vinnetou_config::PrometheusListenScope;
+
+        let dir = tempdir().unwrap();
+        let pub_dir = dir.path().join("pub");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        std::fs::write(pub_dir.join("index.html"), "OK").unwrap();
+
+        let p_vhost = alloc_free_port();
+        let mut cfg = make_base_test_config(dir.path(), p_vhost, None);
+        cfg.vhosts = vec![VirtualHostConfig {
+            id: "app".into(),
+            domains: vec!["app.local".into()],
+            ports: vec![p_vhost],
+            root_dir: Some(pub_dir.to_string_lossy().into_owned()),
+            ..VirtualHostConfig::default()
+        }];
+
+        let (server, _tel, shutdown_tx, handle) = spawn_test_server(cfg.clone());
+        wait_for_port(p_vhost).await;
+
+        // Default prometheus.listen = "admin" -> /metrics on vhost port returns 404
+        let r_priv = send_http_raw(
+            p_vhost,
+            b"GET /metrics HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_priv.starts_with("HTTP/1.1 404"), "{r_priv}");
+
+        // Switching to Public + require_auth enforces token on vhost port
+        let mut cfg_pub = cfg.clone();
+        cfg_pub.observability.prometheus.listen = PrometheusListenScope::Public;
+        cfg_pub.observability.prometheus.require_auth = true;
+        cfg_pub.observability.prometheus.auth_token = Some("prom-tok".into());
+        server.hot_reload(cfg_pub, "prom_test").unwrap();
+
+        let r_unauth = send_http_raw(
+            p_vhost,
+            b"GET /metrics HTTP/1.1\r\nHost: app.local\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401"), "{r_unauth}");
+
+        let r_ok = send_http_raw(
+            p_vhost,
+            b"GET /metrics HTTP/1.1\r\nHost: app.local\r\nX-Vinnetou-Token: prom-tok\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_ok.starts_with("HTTP/1.1 200") && r_ok.contains("vinnetou_requests_total"), "{r_ok}");
+
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn https_advertises_http3_alt_svc_and_respects_bind_unused_global_ports() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempdir().unwrap();
+        let pub_dir = dir.path().join("tls");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        std::fs::write(pub_dir.join("index.html"), "H3_ALT_OK").unwrap();
+
+        let p_unused_http = alloc_free_port();
+        let p_unused_https = alloc_free_port();
+        let p_vh_http = alloc_free_port();
+        let p_vh_https = alloc_free_port();
+
+        let mut cfg = make_base_test_config(dir.path(), p_unused_http, Some(p_unused_https));
+        cfg.server.http3_enabled = true;
+        cfg.server.bind_unused_global_ports = false;
+        cfg.vhosts = vec![VirtualHostConfig {
+            id: "h3_site".into(),
+            domains: vec!["h3-site.local".into()],
+            ports: vec![p_vh_http],
+            https_ports: vec![p_vh_https],
+            root_dir: Some(pub_dir.to_string_lossy().into_owned()),
+            ..VirtualHostConfig::default()
+        }];
+
+        let (server, _tel, shutdown_tx, handle) = spawn_test_server(cfg);
+        wait_for_port(p_vh_https).await;
+
+        // Unused global ports must NOT be bound when bind_unused_global_ports = false
+        let active_ports: Vec<u16> = server
+            .active_listener_addrs()
+            .into_iter()
+            .map(|(a, _)| a.port())
+            .collect();
+        assert!(!active_ports.contains(&p_unused_http), "{active_ports:?}");
+        assert!(!active_ports.contains(&p_unused_https), "{active_ports:?}");
+
+        // Live TLS listener must advertise `alt-svc: h3=":<p_vh_https>"; ma=86400`, never `clear`
+        let ca_pem = server.tls_resolver.local_ca().ca_cert_pem();
+        let mut cursor = std::io::Cursor::new(ca_pem.as_bytes());
+        let certs: Vec<_> = rustls_pemfile::certs(&mut cursor)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        let mut root_store = rustls::RootCertStore::empty();
+        for c in certs {
+            root_store.add(c).unwrap();
+        }
+        let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls_rustcrypto::provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", p_vh_https))
+            .await
+            .unwrap();
+        let sni = rustls::pki_types::ServerName::try_from("h3-site.local").unwrap();
+        let mut tls = connector.connect(sni, tcp).await.unwrap();
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: h3-site.local\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        tls.read_to_end(&mut out).await.unwrap();
+        let resp = String::from_utf8_lossy(&out).to_ascii_lowercase();
+        let expected_alt = format!("alt-svc: h3=\":{p_vh_https}\"; ma=86400");
+        assert!(resp.contains(&expected_alt), "{resp}");
+        assert!(!resp.contains("alt-svc: clear"), "{resp}");
+
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn hyper_fast_path_url_cache_streaming_and_shields() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempdir().unwrap();
+        let pub_dir = dir.path().join("pub");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        std::fs::write(pub_dir.join("index.html"), "<h1>Fast Static Home</h1>").unwrap();
+        let big_payload: Vec<u8> = (0..2048).map(|i| (i % 251) as u8).collect();
+        std::fs::write(pub_dir.join("large.bin"), &big_payload).unwrap();
+
+        let p_http = alloc_free_port();
+        let mut cfg = make_base_test_config(dir.path(), p_http, None);
+        cfg.cache.enabled = true;
+        cfg.cache.max_file_bytes = 512;
+        cfg.cache.stat_ttl_ms = 500;
+        cfg.vhosts = vec![VirtualHostConfig {
+            id: "fast".into(),
+            domains: vec!["localhost".into(), "127.0.0.1".into()],
+            root_dir: Some(pub_dir.to_string_lossy().into_owned()),
+            index_files: vec!["index.html".into()],
+            ..VirtualHostConfig::default()
+        }];
+
+        let (_srv, _tel, shutdown_tx, handle) = spawn_test_server(cfg);
+        wait_for_port(p_http).await;
+
+        // Keep-alive requests hitting fast path twice (populates URL cache then hits RAM)
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", p_http))
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n\
+                  GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        assert_eq!(text.matches("HTTP/1.1 200 OK").count(), 2, "{text}");
+        assert!(text.contains("x-content-type-options: nosniff"), "{text}");
+        assert!(text.contains("x-request-id: vnt-"), "{text}");
+        assert_eq!(text.matches("<h1>Fast Static Home</h1>").count(), 2);
+
+        // Large file (> max_file_bytes) streams cleanly without truncation or buffering errors
+        let r_big = send_http_raw(
+            p_http,
+            b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_big.starts_with("HTTP/1.1 200"), "{r_big}");
+        assert!(r_big.contains("content-length: 2048"), "{r_big}");
+
+        // Range request on streamed large file returns 206 Partial Content
+        let r_range = send_http_raw(
+            p_http,
+            b"GET /large.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=10-19\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_range.starts_with("HTTP/1.1 206"), "{r_range}");
+        assert!(r_range.contains("content-range: bytes 10-19/2048"), "{r_range}");
+
+        // WAF & Dotfile shields still block when fast path inspects clean GETs
+        let r_waf = send_http_raw(
+            p_http,
+            b"GET /?q=1+UNION+SELECT+1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_waf.starts_with("HTTP/1.1 403"), "{r_waf}");
+
+        let r_env = send_http_raw(
+            p_http,
+            b"GET /.env HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r_env.starts_with("HTTP/1.1 403"), "{r_env}");
+
+        let _ = shutdown_tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn fastcgi_keep_conn_reuses_single_tcp_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use vinnetou_config::{BackendServerConfig, UpstreamPoolConfig, UpstreamProtocol};
+        use vinnetou_proxy::fastcgi::{FCGI_END_REQUEST, FCGI_STDOUT};
+        use vinnetou_proxy::{encode_fastcgi_record, forward_fastcgi_request, BalancerRegistry};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let ac = Arc::clone(&accept_count);
+        let rc = Arc::clone(&req_count);
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            ac.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            for iter in 1..=3 {
+                loop {
+                    let mut pos = 0;
+                    let mut saw_end_stdin = false;
+                    while pos + 8 <= buf.len() {
+                        let rec_type = buf[pos + 1];
+                        let content_len = u16::from_be_bytes([buf[pos + 4], buf[pos + 5]]) as usize;
+                        let pad = buf[pos + 6] as usize;
+                        let total = 8 + content_len + pad;
+                        if pos + total > buf.len() {
+                            break;
+                        }
+                        if rec_type == 5 && content_len == 0 {
+                            pos += total;
+                            saw_end_stdin = true;
+                            break;
+                        }
+                        pos += total;
+                    }
+                    if saw_end_stdin {
+                        buf.drain(..pos);
+                        break;
+                    }
+                    let n = sock.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+
+                let idx = rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let cgi = format!("Status: 200 OK\r\nContent-Type: text/plain\r\n\r\nFCGI_KA_{iter}_{idx}");
+                let mut out = encode_fastcgi_record(FCGI_STDOUT, 1, cgi.as_bytes());
+                out.extend_from_slice(&encode_fastcgi_record(FCGI_STDOUT, 1, &[]));
+                out.extend_from_slice(&encode_fastcgi_record(FCGI_END_REQUEST, 1, &[0u8; 8]));
+                sock.write_all(&out).await.unwrap();
+            }
+        });
+
+        let pool_cfg = UpstreamPoolConfig {
+            name: "fcgi_pool".into(),
+            protocol: UpstreamProtocol::FastCgi,
+            keepalive_connections: 4,
+            servers: vec![BackendServerConfig {
+                address: addr.to_string(),
+                weight: 1,
+                enabled: true,
+            }],
+            ..UpstreamPoolConfig::default()
+        };
+        let registry = BalancerRegistry::new(&[pool_cfg]);
+        let mut params = BTreeMap::new();
+        params.insert("REQUEST_METHOD".into(), "GET".into());
+
+        for i in 1..=3 {
+            let resp = forward_fastcgi_request(&registry, "fcgi_pool", loopback_ip(), &params, &[])
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 200);
+            assert_eq!(
+                String::from_utf8_lossy(&resp.body),
+                format!("FCGI_KA_{i}_{i}")
+            );
+        }
+
+        server_task.await.unwrap();
+        assert_eq!(accept_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(req_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn regression_safe_resolve_path_decodes_and_blocks_ads() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = safe_resolve_path(dir.path(), "/hello%20world.txt").unwrap();
+        assert!(
+            resolved.ends_with("hello world.txt"),
+            "expected decoded space path, got {}",
+            resolved.display()
+        );
+        assert!(safe_resolve_path(dir.path(), "/index.php::$DATA").is_none());
+        assert!(safe_resolve_path(dir.path(), "/%3a%3a%24data").is_none());
+    }
+
+    #[tokio::test]
+    async fn regression_autoindex_escapes_html_and_streaming_body_limit_enforces_413() {
+        let dir = tempfile::tempdir().unwrap();
+        let xss_name = "x'onclick='alert(1)&.txt";
+        std::fs::write(dir.path().join(xss_name), b"hi").unwrap();
+        #[cfg(unix)]
+        std::fs::write(dir.path().join("<script>alert(1)<script>.txt"), b"hi").unwrap();
+
+        let port = alloc_free_port();
+        let mut cfg = make_base_test_config(dir.path(), port, None);
+        cfg.vhosts[0].root_dir = Some(dir.path().to_string_lossy().into_owned());
+        cfg.vhosts[0].autoindex.enabled = true;
+        cfg.security.size_limits.enabled = true;
+        cfg.security.size_limits.max_body_bytes = 64;
+
+        let (_srv, _tel, _sd, task) = spawn_test_server(cfg);
+        wait_for_port(port).await;
+
+        let idx_resp = send_http_raw(
+            port,
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(idx_resp.starts_with("HTTP/1.1 200"), "{idx_resp}");
+        assert!(
+            idx_resp.contains("&#39;") && idx_resp.contains("&amp;"),
+            "expected HTML escaping in autoindex:\n{idx_resp}"
+        );
+        assert!(
+            !idx_resp.contains("'onclick='alert(1)"),
+            "unescaped quote/event attribute found:\n{idx_resp}"
+        );
+        #[cfg(unix)]
+        assert!(
+            !idx_resp.contains("<script>alert(1)")
+                && idx_resp.contains("&lt;script&gt;alert(1)&lt;script&gt;.txt"),
+            "unescaped <script> tag in autoindex:\n{idx_resp}"
+        );
+
+        let oversized = "a".repeat(512);
+        let post_req = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            oversized.len(),
+            oversized
+        );
+        let post_resp = send_http_raw(port, post_req.as_bytes()).await;
+        assert!(post_resp.starts_with("HTTP/1.1 413"), "{post_resp}");
+
+        let _ = _sd.send(true);
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn regression_proxy_and_fastcgi_preserve_multiple_set_cookie_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use vinnetou_config::{RouteConfig, RouteHandlerConfig};
+
+        let http_backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_backend_port = http_backend.local_addr().unwrap().port();
+        let http_backend_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = http_backend.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; HttpOnly\r\nConnection: close\r\n\r\nok";
+                let _ = sock.write_all(resp).await;
+            }
+        });
+
+        let fcgi_backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fcgi_backend_port = fcgi_backend.local_addr().unwrap().port();
+        let fcgi_backend_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = fcgi_backend.accept().await {
+                let mut req_id: u16 = 1;
+                loop {
+                    let mut hdr = [0u8; 8];
+                    if sock.read_exact(&mut hdr).await.is_err() {
+                        break;
+                    }
+                    req_id = u16::from_be_bytes([hdr[2], hdr[3]]);
+                    let content_len = u16::from_be_bytes([hdr[4], hdr[5]]) as usize;
+                    let pad_len = hdr[6] as usize;
+                    if content_len + pad_len > 0 {
+                        let mut skip = vec![0u8; content_len + pad_len];
+                        if sock.read_exact(&mut skip).await.is_err() {
+                            break;
+                        }
+                    }
+                    if hdr[1] == 5 && content_len == 0 {
+                        break;
+                    }
+                }
+                let stdout_payload = b"Status: 200 OK\r\nSet-Cookie: c=3; Path=/\r\nSet-Cookie: d=4; Secure\r\nContent-Type: text/plain\r\n\r\nfcgi-ok";
+                let len_be = (stdout_payload.len() as u16).to_be_bytes();
+                let rid_be = req_id.to_be_bytes();
+                let mut out = Vec::new();
+                out.extend_from_slice(&[1, 6, rid_be[0], rid_be[1], len_be[0], len_be[1], 0, 0]);
+                out.extend_from_slice(stdout_payload);
+                out.extend_from_slice(&[1, 6, rid_be[0], rid_be[1], 0, 0, 0, 0]);
+                out.extend_from_slice(&[1, 3, rid_be[0], rid_be[1], 0, 8, 0, 0]);
+                out.extend_from_slice(&[0u8; 8]);
+                let _ = sock.write_all(&out).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let port = alloc_free_port();
+        let mut cfg = make_base_test_config(dir.path(), port, None);
+        cfg.vhosts[0].routes = vec![
+            RouteConfig {
+                path: "/proxy".into(),
+                methods: Vec::new(),
+                handler: RouteHandlerConfig::Proxy {
+                    upstream: format!("127.0.0.1:{http_backend_port}"),
+                    strip_prefix: None,
+                    preserve_host: false,
+                    websocket: false,
+                },
+                rewrites: Vec::new(),
+                headers: Vec::new(),
+                security: None,
+                cors: None,
+                cache_ttl_secs: None,
+                lua_script: None,
+            },
+            RouteConfig {
+                path: "/fcgi".into(),
+                methods: Vec::new(),
+                handler: RouteHandlerConfig::FastCgi {
+                    upstream: format!("127.0.0.1:{fcgi_backend_port}"),
+                    document_root: Some(dir.path().to_string_lossy().into_owned()),
+                    index_script: Some("index.php".into()),
+                },
+                rewrites: Vec::new(),
+                headers: Vec::new(),
+                security: None,
+                cors: None,
+                cache_ttl_secs: None,
+                lua_script: None,
+            },
+        ];
+
+        let (_srv, _tel, sd, task) = spawn_test_server(cfg);
+        wait_for_port(port).await;
+
+        let proxy_resp = send_http_raw(
+            port,
+            b"GET /proxy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let proxy_lower = proxy_resp.to_ascii_lowercase();
+        let proxy_cookies = proxy_lower.matches("set-cookie:").count();
+        assert!(
+            proxy_cookies >= 2 && proxy_resp.contains("a=1") && proxy_resp.contains("b=2"),
+            "expected both Set-Cookie headers from HTTP proxy:\n{proxy_resp}"
+        );
+
+        let fcgi_resp = send_http_raw(
+            port,
+            b"GET /fcgi HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let fcgi_lower = fcgi_resp.to_ascii_lowercase();
+        let fcgi_cookies = fcgi_lower.matches("set-cookie:").count();
+        assert!(
+            fcgi_cookies >= 2 && fcgi_resp.contains("c=3") && fcgi_resp.contains("d=4"),
+            "expected both Set-Cookie headers from FastCGI:\n{fcgi_resp}"
+        );
+
+        let _ = sd.send(true);
+        let _ = task.await;
+        let _ = http_backend_task.await;
+        let _ = fcgi_backend_task.await;
+    }
+
+    #[tokio::test]
+    async fn regression_websocket_upgrade_bidirectional_tunnel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use vinnetou_config::{RouteConfig, RouteHandlerConfig};
+
+        let ws_backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_backend.local_addr().unwrap().port();
+        let ws_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = ws_backend.accept().await {
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf).to_ascii_lowercase();
+                assert!(req_str.contains("upgrade: websocket"), "{req_str}");
+                sock.write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let mut msg = [0u8; 7];
+                sock.read_exact(&mut msg).await.unwrap();
+                assert_eq!(&msg, b"ping-ws");
+                sock.write_all(b"pong-ws").await.unwrap();
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let port = alloc_free_port();
+        let mut cfg = make_base_test_config(dir.path(), port, None);
+        cfg.vhosts[0].routes = vec![RouteConfig {
+            path: "/ws".into(),
+            methods: Vec::new(),
+            handler: RouteHandlerConfig::Proxy {
+                upstream: format!("127.0.0.1:{ws_port}"),
+                strip_prefix: None,
+                preserve_host: true,
+                websocket: true,
+            },
+            rewrites: Vec::new(),
+            headers: Vec::new(),
+            security: None,
+            cors: None,
+            cache_ttl_secs: None,
+            lua_script: None,
+        }];
+
+        let (_srv, _tel, sd, task) = spawn_test_server(cfg);
+        wait_for_port(port).await;
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        client
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let mut hdr_buf = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            client.read_exact(&mut b).await.unwrap();
+            hdr_buf.push(b[0]);
+            if hdr_buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let hdr_str = String::from_utf8_lossy(&hdr_buf);
+        assert!(hdr_str.starts_with("HTTP/1.1 101"), "{hdr_str}");
+
+        client.write_all(b"ping-ws").await.unwrap();
+        let mut reply = [0u8; 7];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong-ws");
+
+        let _ = sd.send(true);
+        let _ = task.await;
+        let _ = ws_task.await;
+    }
+
+    #[tokio::test]
+    async fn regression_fast_path_with_access_log_keepalive_no_deadlock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), b"hello-fast-path").unwrap();
+
+        let port = alloc_free_port();
+        let mut cfg = make_base_test_config(dir.path(), port, None);
+        cfg.vhosts[0].root_dir = Some(dir.path().to_string_lossy().into_owned());
+        cfg.observability.access_log.enabled = false;
+
+        let resolver = Arc::new(DynamicSniResolver::from_config(&cfg).unwrap());
+        let telemetry = Arc::new(TelemetryRegistry::new());
+        let plugins = Arc::new(PluginManager::new(telemetry.clone()));
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel(64);
+        let srv = Arc::new(
+            VinnetouServer::new(cfg.clone(), resolver, plugins, telemetry, Some(log_tx)).unwrap(),
+        );
+
+        let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let srv_clone = srv.clone();
+        let task = tokio::spawn(async move {
+            let _ = srv_clone.serve_forever(sd_rx).await;
+        });
+        wait_for_port(port).await;
+
+        let r1 = send_http_raw(
+            port,
+            b"GET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(r1.starts_with("HTTP/1.1 200") && r1.contains("hello-fast-path"), "{r1}");
+        assert!(log_rx.try_recv().is_err());
+
+        let mut cfg2 = cfg.clone();
+        cfg2.observability.access_log.enabled = true;
+        srv.hot_reload(cfg2, "test_enable_access_log").unwrap();
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream
+            .write_all(
+                b"GET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut resp_bytes = Vec::new();
+        stream.read_to_end(&mut resp_bytes).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+        assert_eq!(resp_str.matches("hello-fast-path").count(), 2, "{resp_str}");
+
+        let e1 = tokio::time::timeout(std::time::Duration::from_secs(2), log_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let e2 = tokio::time::timeout(std::time::Duration::from_secs(2), log_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(e1.status, 200);
+        assert_eq!(e2.status, 200);
+        assert_eq!(e1.uri, "/index.html");
+
+        let _ = sd_tx.send(true);
+        let _ = task.await;
     }
 }

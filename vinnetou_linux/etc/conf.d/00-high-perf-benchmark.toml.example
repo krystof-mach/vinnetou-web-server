@@ -1,0 +1,16 @@
+# Optional high-throughput static benchmark / edge tuning drop-in
+# Copy to /etc/vinnetou/conf.d/00-high-perf-benchmark.toml to activate.
+
+[server]
+workers = 0
+max_connections = 300000
+io_engine = "auto"
+
+[security.rate_limiting]
+enabled = true
+requests_per_second = 1000000
+burst = 2000000
+exempt_cidrs = ["127.0.0.0/8", "::1/128"]
+
+[observability.access_log]
+enabled = false

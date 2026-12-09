@@ -77,6 +77,8 @@ x_content_type_options = true
 x_frame_options = "SAMEORIGIN"
 referrer_policy = "strict-origin-when-cross-origin"
 strict_transport_security = true
+# content_security_policy = "default-src 'self'; frame-ancestors 'self'"
+# permissions_policy = "camera=(), microphone=(), geolocation=()"
 server_banner_masking = true
 
 [security.rate_limiting]
@@ -84,7 +86,7 @@ enabled = true
 requests_per_second = 100
 burst = 200
 max_concurrent_per_ip = 128
-exempt_cidrs = ["127.0.0.1/32", "::1/128"]
+exempt_cidrs = ["127.0.0.0/8", "::1/128"]
 
 [security.waf]
 mode = "standard"
@@ -139,6 +141,12 @@ precompressed_files = true
 min_size_bytes = 512
 level = 5
 
+# Out-of-the-box PHP runtime (uses active PHP-FPM, managed php-cgi, or php CLI when enabled)
+[vhosts.php]
+enabled = false
+index_script = "index.php"
+workers = 4
+
 [[vhosts.routes]]
 path = "/healthz"
 methods = ["GET"]
@@ -176,6 +184,7 @@ path = "stderr"
 [observability.prometheus]
 enabled = true
 path = "/metrics"
+listen = "admin"
 
 [observability.opentelemetry]
 enabled = false

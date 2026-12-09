@@ -10,6 +10,7 @@ description = "Embedded strictly-local Web GUI and Management REST API for Vinne
 vinnetou-core = { workspace = true }
 vinnetou-config = { workspace = true }
 vinnetou-tls = { workspace = true }
+vinnetou-proxy = { workspace = true }
 vinnetou-plugins = { workspace = true }
 tokio = { workspace = true }
 bytes = { workspace = true }

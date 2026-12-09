@@ -33,11 +33,8 @@ pub struct AcmeCertMetadata {
 }
 
 impl AcmeManager {
-    /// Initializes ACME storage directories and loads any existing cached certificates.
+    /// Initializes ACME state and loads any existing cached certificates without creating empty directories prematurely.
     pub fn new(config: AcmeConfig) -> Result<Self> {
-        let storage = Path::new(&config.storage_dir);
-        std::fs::create_dir_all(storage)?;
-
         let mgr = Self {
             config,
             http01_challenges: DashMap::new(),
@@ -114,7 +111,7 @@ impl AcmeManager {
 
         let identity = load_certified_key_from_pem(cert_pem, key_pem)?;
         std::fs::write(domain_dir.join("fullchain.pem"), cert_pem)?;
-        std::fs::write(domain_dir.join("privkey.pem"), key_pem)?;
+        crate::local_ca::write_private_key_secure(&domain_dir.join("privkey.pem"), key_pem)?;
 
         let meta = AcmeCertMetadata {
             domain: domain.to_string(),

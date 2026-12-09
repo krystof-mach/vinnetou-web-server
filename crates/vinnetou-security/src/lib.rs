@@ -8,8 +8,9 @@ pub mod rate_limit;
 pub mod waf;
 
 pub use auth::{
-    evaluate_forward_auth, evaluate_sync_auth, evaluate_sync_auth_compiled, mint_jwt_hs256,
-    parse_client_ip, resolve_real_client_ip, verify_jwt_hs256, AuthDecision, IpCidr,
+    constant_time_eq, evaluate_forward_auth, evaluate_sync_auth, evaluate_sync_auth_compiled,
+    mint_jwt_hs256, parse_client_ip, resolve_real_client_ip, verify_jwt_hs256, AuthDecision,
+    IpCidr,
 };
 pub use hardening::{
     apply_security_headers, evaluate_dotfile_compiled, evaluate_dotfile_protection,
@@ -22,7 +23,7 @@ pub use waf::{WafEngine, WafVerdict};
 use chrono::Utc;
 use regex::RegexSet;
 use std::collections::BTreeMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use vinnetou_config::SecuritySection;
 use vinnetou_core::{SecurityBlockEvent, TelemetryRegistry};
@@ -33,20 +34,32 @@ pub struct CompiledSecurityPolicy {
     pub config: SecuritySection,
     pub dotfile: CompiledDotfileRules,
     pub rate_exempt: Vec<IpCidr>,
+    pub rate_exempt_v4_loopback: bool,
+    pub rate_exempt_v6_loopback: bool,
     pub auth_allow: Vec<IpCidr>,
     pub auth_deny: Vec<IpCidr>,
     pub waf_custom: Option<RegexSet>,
+    pub prebuilt_sec_headers_http: Vec<(&'static str, String)>,
+    pub prebuilt_sec_headers_https: Vec<(&'static str, String)>,
+    pub server_banner: Option<String>,
 }
 
 impl CompiledSecurityPolicy {
     pub fn compile(config: SecuritySection) -> Self {
         let dotfile = CompiledDotfileRules::compile(&config.dotfile_protection);
-        let rate_exempt = config
+        let rate_exempt: Vec<IpCidr> = config
             .rate_limiting
             .exempt_cidrs
             .iter()
             .filter_map(|s| IpCidr::parse(s).ok())
             .collect();
+        let lo4_a = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+        let lo4_b = IpAddr::V4(Ipv4Addr::new(127, 255, 255, 254));
+        let rate_exempt_v4_loopback = rate_exempt
+            .iter()
+            .any(|c| c.contains(lo4_a) && c.contains(lo4_b));
+        let lo6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        let rate_exempt_v6_loopback = rate_exempt.iter().any(|c| c.contains(lo6));
         let auth_allow = config
             .auth
             .ip_allowlist
@@ -64,14 +77,73 @@ impl CompiledSecurityPolicy {
         } else {
             RegexSet::new(&config.waf.custom_patterns).ok()
         };
+
+        let sh = &config.default_security_headers;
+        let mut prebuilt_http: Vec<(&'static str, String)> = Vec::new();
+        if sh.enabled {
+            if sh.x_content_type_options {
+                prebuilt_http.push(("x-content-type-options", "nosniff".to_string()));
+            }
+            if let Some(ref frame_opt) = sh.x_frame_options {
+                prebuilt_http.push(("x-frame-options", frame_opt.clone()));
+            }
+            if let Some(ref ref_pol) = sh.referrer_policy {
+                prebuilt_http.push(("referrer-policy", ref_pol.clone()));
+            }
+            if let Some(ref csp) = sh.content_security_policy {
+                if !csp.trim().is_empty() {
+                    prebuilt_http.push(("content-security-policy", csp.clone()));
+                }
+            }
+            if let Some(ref pp) = sh.permissions_policy {
+                if !pp.trim().is_empty() {
+                    prebuilt_http.push(("permissions-policy", pp.clone()));
+                }
+            }
+        }
+        let mut prebuilt_https = prebuilt_http.clone();
+        if sh.enabled && sh.strict_transport_security {
+            prebuilt_https.push((
+                "strict-transport-security",
+                "max-age=31536000; includeSubDomains".to_string(),
+            ));
+        }
+        let server_banner = if sh.enabled && sh.server_banner_masking {
+            Some(
+                sh.custom_server_banner
+                    .clone()
+                    .unwrap_or_else(|| "Vinnetou".to_string()),
+            )
+        } else {
+            None
+        };
+
         Self {
             config,
             dotfile,
             rate_exempt,
+            rate_exempt_v4_loopback,
+            rate_exempt_v6_loopback,
             auth_allow,
             auth_deny,
             waf_custom,
+            prebuilt_sec_headers_http: prebuilt_http,
+            prebuilt_sec_headers_https: prebuilt_https,
+            server_banner,
         }
+    }
+
+    #[inline]
+    pub fn is_rate_exempt(&self, ip: IpAddr) -> bool {
+        if self.rate_exempt.is_empty() {
+            return false;
+        }
+        match ip {
+            IpAddr::V4(v4) if v4.is_loopback() && self.rate_exempt_v4_loopback => return true,
+            IpAddr::V6(v6) if v6.is_loopback() && self.rate_exempt_v6_loopback => return true,
+            _ => {}
+        }
+        self.rate_exempt.iter().any(|c| c.contains(ip))
     }
 }
 
@@ -106,8 +178,14 @@ impl SecurityShield {
         }
     }
 
+    #[inline]
     pub fn rate_limiter(&self) -> &GcraRateLimiter {
         &self.rate_limiter
+    }
+
+    #[inline]
+    pub fn waf(&self) -> &WafEngine {
+        &self.waf
     }
 
     /// Evaluates every security policy layer using pre-compiled rules, CIDRs, and patterns.
@@ -527,6 +605,106 @@ mod tests {
         ));
         assert!(matches!(
             evaluate_sync_auth(&auth, ok_ip, &jwt_hdrs, 2_500),
+            AuthDecision::Deny { status: 401, .. }
+        ));
+    }
+
+    #[test]
+    fn security_headers_inject_csp_and_permissions_policy() {
+        let mut sec_hdr_cfg = vinnetou_config::SecurityHeadersConfig::default();
+        sec_hdr_cfg.content_security_policy =
+            Some("default-src 'self'; frame-ancestors 'self'".into());
+        sec_hdr_cfg.permissions_policy =
+            Some("camera=(), microphone=(), geolocation=()".into());
+
+        let mut hdrs = BTreeMap::new();
+        apply_security_headers(&sec_hdr_cfg, true, &mut hdrs);
+        assert_eq!(
+            hdrs.get("content-security-policy").map(String::as_str),
+            Some("default-src 'self'; frame-ancestors 'self'")
+        );
+        assert_eq!(
+            hdrs.get("permissions-policy").map(String::as_str),
+            Some("camera=(), microphone=(), geolocation=()")
+        );
+        assert!(hdrs.contains_key("strict-transport-security"));
+    }
+
+    #[test]
+    fn regression_security_hardening_waf_and_auth() {
+        use std::net::IpAddr;
+        use vinnetou_config::{
+            AuthConfig, BasicAuthUser, DotfileConfig, PathTraversalConfig, WafConfig,
+        };
+
+        // 1. Dotfile protection blocks double-encoded %252eenv and nested .well-known/.env
+        let mut dot_cfg = DotfileConfig::default();
+        dot_cfg.enabled = true;
+        assert!(matches!(
+            evaluate_dotfile_protection(&dot_cfg, "/.well-known/.env"),
+            HardeningDecision::Block { .. }
+        ));
+        assert!(matches!(
+            evaluate_dotfile_protection(&dot_cfg, "/%252eenv"),
+            HardeningDecision::Block { .. }
+        ));
+        assert!(matches!(
+            evaluate_dotfile_protection(&dot_cfg, "/.well-known/acme-challenge/token123"),
+            HardeningDecision::Allow
+        ));
+
+        // 2. Path traversal blocks raw and percent-encoded NTFS Alternate Data Streams
+        let mut pt_cfg = PathTraversalConfig::default();
+        pt_cfg.enabled = true;
+        assert!(matches!(
+            evaluate_path_traversal(&pt_cfg, "/index.php::$DATA"),
+            HardeningDecision::Block { .. }
+        ));
+        assert!(matches!(
+            evaluate_path_traversal(&pt_cfg, "/%3a%3a%24data"),
+            HardeningDecision::Block { .. }
+        ));
+
+        // 3. WAF inspects percent-decoded headers (User-Agent: %73%71%6c%6d%61%70 == "sqlmap")
+        let waf = WafEngine::new();
+        let mut waf_cfg = WafConfig::default();
+        waf_cfg.mode = vinnetou_config::WafMode::Standard;
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("user-agent".to_string(), "%73%71%6c%6d%61%70".to_string());
+        let verdict = waf.inspect(&waf_cfg, "/", &hdrs, b"");
+        assert!(
+            !matches!(verdict, WafVerdict::Clean),
+            "expected encoded sqlmap UA to be caught, got {verdict:?}"
+        );
+
+        // 4. Basic Auth accepts uppercase sha256:<HEX> digest
+        let mut auth_cfg = AuthConfig::default();
+        auth_cfg.enabled = true;
+        auth_cfg.basic_realm = Some("test".to_string());
+        auth_cfg.basic_users = vec![BasicAuthUser {
+            username: "user".to_string(),
+            // sha256("secret") in uppercase hex
+            password:
+                "sha256:2BB80D537B1DA3E38BD30361AA855686BDE0EACD7162FEF6A25FE97BF527A25B"
+                    .to_string(),
+        }];
+        let mut auth_hdrs = BTreeMap::new();
+        // base64("user:secret") == "dXNlcjpzZWNyZXQ="
+        auth_hdrs.insert(
+            "authorization".to_string(),
+            "Basic dXNlcjpzZWNyZXQ=".to_string(),
+        );
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(matches!(
+            evaluate_sync_auth(&auth_cfg, ip, &auth_hdrs, 1_700_000_000),
+            AuthDecision::Allow { .. }
+        ));
+        auth_hdrs.insert(
+            "authorization".to_string(),
+            "Basic dXNlcjp3cm9uZw==".to_string(),
+        );
+        assert!(matches!(
+            evaluate_sync_auth(&auth_cfg, ip, &auth_hdrs, 1_700_000_000),
             AuthDecision::Deny { status: 401, .. }
         ));
     }

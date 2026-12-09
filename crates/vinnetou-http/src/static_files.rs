@@ -3,15 +3,17 @@
 //! HTTP `Range` (`206 Partial Content`), pre-compressed asset detection, content negotiation,
 //! and modern HTML/JSON directory autoindex.
 
-use crate::cache::{CachedStaticAsset, StaticAssetCache};
-use crate::compression::{compress_bytes, negotiate_encoding, ContentEncoding};
+use crate::cache::{CachedEncodingVariant, CachedStaticAsset, StaticAssetCache};
+use crate::compression::{compress_bytes, negotiate_encodings_ordered, ContentEncoding};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use vinnetou_config::{AutoIndexConfig, AutoIndexFormat, CacheSection, CompressionConfig};
 
@@ -29,6 +31,23 @@ pub struct FastStaticResponse {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
     pub body: Bytes,
+}
+
+/// Native `http::HeaderMap` / streaming response returned by `serve_static_hyper_fast`.
+pub enum HyperStaticOutcome {
+    Response {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Bytes,
+    },
+    StreamFile {
+        status: StatusCode,
+        headers: HeaderMap,
+        path: PathBuf,
+        offset: u64,
+        len: u64,
+    },
+    NotFound,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,6 +94,237 @@ pub fn serve_static_path(
     })
 }
 
+enum ResolvedStatic {
+    Cached {
+        path: PathBuf,
+        asset: Arc<CachedStaticAsset>,
+    },
+    DiskFile {
+        path: PathBuf,
+        meta: std::fs::Metadata,
+    },
+    AutoIndex(PathBuf),
+    Forbidden(&'static [u8]),
+    StatusOnly(u16),
+    NotFound,
+}
+
+fn resolve_static_target(
+    root_dir: &Path,
+    request_path: &str,
+    index_files: &[String],
+    try_files: &[String],
+    autoindex: &AutoIndexConfig,
+    cache: Option<&StaticAssetCache>,
+    cache_cfg: &CacheSection,
+) -> ResolvedStatic {
+    let used_try_files = !try_files.is_empty();
+    if let Some(c) = cache {
+        if let Some(hit) = c.lookup_url(root_dir, request_path, used_try_files, cache_cfg) {
+            if let Some(asset) = hit.asset.clone() {
+                return ResolvedStatic::Cached {
+                    path: hit.resolved_path.clone(),
+                    asset,
+                };
+            }
+            if let Ok(meta) = std::fs::metadata(&hit.resolved_path) {
+                if meta.is_file() {
+                    return ResolvedStatic::DiskFile {
+                        path: hit.resolved_path.clone(),
+                        meta,
+                    };
+                }
+            }
+        }
+    }
+
+    let resolved_path = if used_try_files {
+        let mut chosen: Option<PathBuf> = None;
+        for token in try_files {
+            if token == "$uri" {
+                if let Some(target) = safe_resolve_path(root_dir, request_path) {
+                    if std::fs::metadata(&target).is_ok_and(|m| m.is_file()) {
+                        chosen = Some(target);
+                        break;
+                    }
+                }
+            } else if token == "$uri/" {
+                if let Some(target) = safe_resolve_path(root_dir, request_path) {
+                    if std::fs::metadata(&target).is_ok_and(|m| m.is_dir()) {
+                        for idx in index_files {
+                            let candidate = target.join(idx);
+                            if std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
+                                chosen = Some(candidate);
+                                break;
+                            }
+                        }
+                        if chosen.is_some() {
+                            break;
+                        }
+                        if autoindex.enabled {
+                            if !is_within_root(root_dir, &target, cache) {
+                                return ResolvedStatic::Forbidden(
+                                    b"403 Forbidden: Access outside document root denied",
+                                );
+                            }
+                            return ResolvedStatic::AutoIndex(target);
+                        }
+                    }
+                }
+            } else if let Some(code_str) = token.strip_prefix('=') {
+                if let Ok(code) = code_str.parse::<u16>() {
+                    return ResolvedStatic::StatusOnly(code);
+                }
+            } else if token.starts_with('/') {
+                if let Some(target) = safe_resolve_path(root_dir, token) {
+                    if std::fs::metadata(&target).is_ok_and(|m| m.is_file()) {
+                        chosen = Some(target);
+                        break;
+                    }
+                }
+            }
+        }
+        match chosen {
+            Some(p) => p,
+            None => return ResolvedStatic::NotFound,
+        }
+    } else {
+        let Some(target) = safe_resolve_path(root_dir, request_path) else {
+            return ResolvedStatic::NotFound;
+        };
+        let Ok(meta) = std::fs::metadata(&target) else {
+            if is_blocked_script_source(&target) {
+                return ResolvedStatic::Forbidden(
+                    b"403 Forbidden: PHP execution is not configured for this virtual host",
+                );
+            }
+            return ResolvedStatic::NotFound;
+        };
+        if meta.is_dir() {
+            let mut found_idx: Option<PathBuf> = None;
+            for idx in index_files {
+                let candidate = target.join(idx);
+                if std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
+                    found_idx = Some(candidate);
+                    break;
+                }
+            }
+            match found_idx {
+                Some(p) => p,
+                None => {
+                    if autoindex.enabled {
+                        if !is_within_root(root_dir, &target, cache) {
+                            return ResolvedStatic::Forbidden(
+                                b"403 Forbidden: Access outside document root denied",
+                            );
+                        }
+                        return ResolvedStatic::AutoIndex(target);
+                    }
+                    return ResolvedStatic::Forbidden(
+                        b"403 Forbidden: Directory listing disabled",
+                    );
+                }
+            }
+        } else if meta.is_file() {
+            if is_blocked_script_source(&target) {
+                tracing::warn!(
+                    path = %target.display(),
+                    "Blocked static download of PHP script (no active PHP/FastCGI handler configured)"
+                );
+                return ResolvedStatic::Forbidden(
+                    b"403 Forbidden: PHP execution is not configured for this virtual host",
+                );
+            }
+            return finish_resolved_file(
+                root_dir,
+                request_path,
+                used_try_files,
+                target,
+                meta,
+                cache,
+                cache_cfg,
+            );
+        } else {
+            return ResolvedStatic::NotFound;
+        }
+    };
+
+    if is_blocked_script_source(&resolved_path) {
+        tracing::warn!(
+            path = %resolved_path.display(),
+            "Blocked static download of PHP script (no active PHP/FastCGI handler configured)"
+        );
+        return ResolvedStatic::Forbidden(
+            b"403 Forbidden: PHP execution is not configured for this virtual host",
+        );
+    }
+
+    let Ok(meta) = std::fs::metadata(&resolved_path) else {
+        return ResolvedStatic::NotFound;
+    };
+    if !meta.is_file() {
+        return ResolvedStatic::NotFound;
+    }
+
+    finish_resolved_file(
+        root_dir,
+        request_path,
+        used_try_files,
+        resolved_path,
+        meta,
+        cache,
+        cache_cfg,
+    )
+}
+
+fn finish_resolved_file(
+    root_dir: &Path,
+    request_path: &str,
+    used_try_files: bool,
+    resolved_path: PathBuf,
+    meta: std::fs::Metadata,
+    cache: Option<&StaticAssetCache>,
+    cache_cfg: &CacheSection,
+) -> ResolvedStatic {
+    if !is_within_root(root_dir, &resolved_path, cache) {
+        return ResolvedStatic::Forbidden(b"403 Forbidden: Access outside document root denied");
+    }
+    if let Some(c) = cache {
+        if let Some(asset) = c.get_or_load(&resolved_path, cache_cfg, |p, len, mtime| {
+            (
+                compute_etag(p, len, mtime),
+                format_http_date(mtime),
+                guess_mime_type(p),
+            )
+        }) {
+            c.insert_url(
+                root_dir,
+                request_path,
+                used_try_files,
+                resolved_path.clone(),
+                Some(Arc::clone(&asset)),
+                cache_cfg,
+            );
+            return ResolvedStatic::Cached {
+                path: resolved_path,
+                asset,
+            };
+        }
+        c.insert_url(
+            root_dir,
+            request_path,
+            used_try_files,
+            resolved_path.clone(),
+            None,
+            cache_cfg,
+        );
+    }
+    ResolvedStatic::DiskFile {
+        path: resolved_path,
+        meta,
+    }
+}
+
 /// High-speed zero-copy static file & `try_files` resolver backed by `StaticAssetCache`
 /// and seek-based partial reads for large uncached `Range` requests.
 #[allow(clippy::too_many_arguments)]
@@ -92,159 +342,186 @@ pub fn serve_static_fast(
     static_max_age_secs: Option<u64>,
     immutable_assets: bool,
 ) -> Option<FastStaticResponse> {
-    if !try_files.is_empty() {
-        for token in try_files {
-            if token == "$uri" {
-                if let Some(target) = safe_resolve_path(root_dir, request_path) {
-                    if target.is_file() {
-                        return serve_file_fast(
-                            &target,
-                            method,
-                            compression,
-                            req_headers,
-                            cache,
-                            cache_cfg,
-                            static_max_age_secs,
-                            immutable_assets,
-                        );
-                    }
-                }
-            } else if token == "$uri/" {
-                if let Some(target) = safe_resolve_path(root_dir, request_path) {
-                    if target.is_dir() {
-                        for idx in index_files {
-                            let candidate = target.join(idx);
-                            if candidate.is_file() {
-                                return serve_file_fast(
-                                    &candidate,
-                                    method,
-                                    compression,
-                                    req_headers,
-                                    cache,
-                                    cache_cfg,
-                                    static_max_age_secs,
-                                    immutable_assets,
-                                );
-                            }
-                        }
-                        if autoindex.enabled {
-                            let ai = render_autoindex(&target, request_path, autoindex);
-                            return Some(FastStaticResponse {
-                                status: ai.status,
-                                headers: ai.headers,
-                                body: Bytes::from(ai.body),
-                            });
-                        }
-                    }
-                }
-            } else if let Some(code_str) = token.strip_prefix('=') {
-                if let Ok(code) = code_str.parse::<u16>() {
-                    return Some(FastStaticResponse {
-                        status: code,
-                        headers: plain_text_headers(),
-                        body: Bytes::from(format!("{code}")),
-                    });
-                }
-            } else if token.starts_with('/') {
-                if let Some(target) = safe_resolve_path(root_dir, token) {
-                    if target.is_file() {
-                        return serve_file_fast(
-                            &target,
-                            method,
-                            compression,
-                            req_headers,
-                            cache,
-                            cache_cfg,
-                            static_max_age_secs,
-                            immutable_assets,
-                        );
-                    }
-                }
-            }
-        }
-        return None;
-    }
-
-    let target = safe_resolve_path(root_dir, request_path)?;
-    if !target.exists() {
-        return None;
-    }
-
-    if target.is_dir() {
-        for idx in index_files {
-            let candidate = target.join(idx);
-            if candidate.is_file() {
-                return serve_file_fast(
-                    &candidate,
-                    method,
-                    compression,
-                    req_headers,
-                    cache,
-                    cache_cfg,
-                    static_max_age_secs,
-                    immutable_assets,
-                );
-            }
-        }
-        if autoindex.enabled {
-            let ai = render_autoindex(&target, request_path, autoindex);
-            return Some(FastStaticResponse {
-                status: ai.status,
-                headers: ai.headers,
-                body: Bytes::from(ai.body),
-            });
-        }
-        return Some(FastStaticResponse {
-            status: 403,
-            headers: plain_text_headers(),
-            body: Bytes::from_static(b"403 Forbidden: Directory listing disabled"),
-        });
-    }
-
-    serve_file_fast(
-        &target,
-        method,
-        compression,
-        req_headers,
+    match resolve_static_target(
+        root_dir,
+        request_path,
+        index_files,
+        try_files,
+        autoindex,
         cache,
         cache_cfg,
-        static_max_age_secs,
-        immutable_assets,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn serve_file_fast(
-    file_path: &Path,
-    method: &str,
-    compression: &CompressionConfig,
-    req_headers: &BTreeMap<String, String>,
-    cache: Option<&StaticAssetCache>,
-    cache_cfg: &CacheSection,
-    static_max_age_secs: Option<u64>,
-    immutable_assets: bool,
-) -> Option<FastStaticResponse> {
-    if let Some(asset) = cache.and_then(|c| {
-        c.get_or_load(file_path, cache_cfg, |p, len, mtime| {
-            (
-                compute_etag(p, len, mtime),
-                format_http_date(mtime),
-                guess_mime_type(p),
-            )
-        })
-    }) {
-        return Some(serve_cached_asset(
-            file_path,
+    ) {
+        ResolvedStatic::Cached { path, asset } => Some(serve_cached_asset(
+            &path,
             &asset,
             method,
             compression,
             req_headers,
             static_max_age_secs,
             immutable_assets,
-        ));
+        )),
+        ResolvedStatic::DiskFile { path, meta } => serve_disk_file_btree(
+            &path,
+            &meta,
+            method,
+            compression,
+            req_headers,
+            static_max_age_secs,
+            immutable_assets,
+        ),
+        ResolvedStatic::AutoIndex(dir) => {
+            let ai = render_autoindex(&dir, request_path, autoindex);
+            Some(FastStaticResponse {
+                status: ai.status,
+                headers: ai.headers,
+                body: Bytes::from(ai.body),
+            })
+        }
+        ResolvedStatic::Forbidden(msg) => Some(FastStaticResponse {
+            status: 403,
+            headers: plain_text_headers(),
+            body: Bytes::from_static(msg),
+        }),
+        ResolvedStatic::StatusOnly(code) => Some(FastStaticResponse {
+            status: code,
+            headers: plain_text_headers(),
+            body: Bytes::from(format!("{code}")),
+        }),
+        ResolvedStatic::NotFound => None,
+    }
+}
+
+/// Native `http::HeaderMap` zero-alloc Hyper hot path for static files (RAM cache hits take 0 disk syscalls
+/// and 0 `String`/`BTreeMap` allocations; large files `> max_file_bytes` stream without buffering into RAM).
+#[allow(clippy::too_many_arguments)]
+pub fn serve_static_hyper_fast(
+    root_dir: &Path,
+    request_path: &str,
+    method: &Method,
+    index_files: &[String],
+    try_files: &[String],
+    autoindex: &AutoIndexConfig,
+    compression: &CompressionConfig,
+    req_headers: &HeaderMap,
+    cache: &StaticAssetCache,
+    cache_cfg: &CacheSection,
+    prebuilt_cache_control: Option<&HeaderValue>,
+) -> HyperStaticOutcome {
+    let used_try_files = !try_files.is_empty();
+    if let Some(hit) = cache.lookup_url(root_dir, request_path, used_try_files, cache_cfg) {
+        if let Some(ref asset) = hit.asset {
+            return serve_cached_asset_hyper(
+                &hit.resolved_path,
+                asset,
+                method,
+                compression,
+                req_headers,
+                prebuilt_cache_control,
+            );
+        }
     }
 
-    let meta = std::fs::metadata(file_path).ok()?;
+    match resolve_static_target(
+        root_dir,
+        request_path,
+        index_files,
+        try_files,
+        autoindex,
+        Some(cache),
+        cache_cfg,
+    ) {
+        ResolvedStatic::Cached { path, asset } => serve_cached_asset_hyper(
+            &path,
+            &asset,
+            method,
+            compression,
+            req_headers,
+            prebuilt_cache_control,
+        ),
+        ResolvedStatic::DiskFile { path, meta } => serve_disk_file_hyper(
+            &path,
+            &meta,
+            method,
+            compression,
+            req_headers,
+            prebuilt_cache_control,
+        ),
+        ResolvedStatic::AutoIndex(dir) => {
+            let ai = render_autoindex(&dir, request_path, autoindex);
+            let mut headers = HeaderMap::with_capacity(2);
+            if let Some(ct) = ai.headers.get("content-type") {
+                if let Ok(v) = HeaderValue::from_str(ct) {
+                    headers.insert(header::CONTENT_TYPE, v);
+                }
+            }
+            headers.insert(header::CONTENT_LENGTH, len_header_value(ai.body.len()));
+            HyperStaticOutcome::Response {
+                status: StatusCode::from_u16(ai.status).unwrap_or(StatusCode::OK),
+                headers,
+                body: Bytes::from(ai.body),
+            }
+        }
+        ResolvedStatic::Forbidden(msg) => {
+            let mut headers = HeaderMap::with_capacity(2);
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            headers.insert(header::CONTENT_LENGTH, len_header_value(msg.len()));
+            HyperStaticOutcome::Response {
+                status: StatusCode::FORBIDDEN,
+                headers,
+                body: Bytes::from_static(msg),
+            }
+        }
+        ResolvedStatic::StatusOnly(code) => {
+            let s = format!("{code}");
+            let mut headers = HeaderMap::with_capacity(2);
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            headers.insert(header::CONTENT_LENGTH, len_header_value(s.len()));
+            HyperStaticOutcome::Response {
+                status: StatusCode::from_u16(code).unwrap_or(StatusCode::OK),
+                headers,
+                body: Bytes::from(s.into_bytes()),
+            }
+        }
+        ResolvedStatic::NotFound => HyperStaticOutcome::NotFound,
+    }
+}
+
+/// Returns true if a static file path targets a PHP/server-side script source that must never
+/// be served verbatim as downloadable text or `application/octet-stream` when no handler runs.
+pub fn is_blocked_script_source(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let name_no_ads = name.split(':').next().unwrap_or(name);
+    let clean = name_no_ads.trim_end_matches(['.', ' ']);
+    let Some((_, ext)) = clean.rsplit_once('.') else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("php")
+        || ext.eq_ignore_ascii_case("phtml")
+        || ext.eq_ignore_ascii_case("phar")
+        || ext.eq_ignore_ascii_case("php3")
+        || ext.eq_ignore_ascii_case("php4")
+        || ext.eq_ignore_ascii_case("php5")
+        || ext.eq_ignore_ascii_case("php7")
+        || ext.eq_ignore_ascii_case("php8")
+        || ext.eq_ignore_ascii_case("inc")
+}
+fn serve_disk_file_btree(
+    file_path: &Path,
+    meta: &std::fs::Metadata,
+    method: &str,
+    compression: &CompressionConfig,
+    req_headers: &BTreeMap<String, String>,
+    static_max_age_secs: Option<u64>,
+    immutable_assets: bool,
+) -> Option<FastStaticResponse> {
     let modified_secs = meta
         .modified()
         .ok()
@@ -311,41 +588,41 @@ fn serve_file_fast(
 
     let raw_bytes = std::fs::read(file_path).ok()?;
     let accept_enc = header_ci(req_headers, "accept-encoding");
-    let chosen_enc = negotiate_encoding(accept_enc, compression);
-
-    if chosen_enc != ContentEncoding::Identity {
+    if compression.enabled && is_compressible_mime(mime) {
         headers.insert("vary".into(), "Accept-Encoding".into());
-        if compression.precompressed_files {
-            if let Some(ext) = chosen_enc.file_extension() {
-                let sidecar = PathBuf::from(format!("{}.{}", file_path.display(), ext));
-                if sidecar.is_file() {
-                    if let Ok(pre) = std::fs::read(sidecar) {
-                        if let Some(enc_name) = chosen_enc.header_value() {
-                            headers.insert("content-encoding".into(), enc_name.into());
+        for chosen_enc in negotiate_encodings_ordered(accept_enc, compression) {
+            if compression.precompressed_files {
+                if let Some(ext) = chosen_enc.file_extension() {
+                    let sidecar = PathBuf::from(format!("{}.{}", file_path.display(), ext));
+                    if sidecar.is_file() && sidecar_within_parent(file_path, &sidecar) {
+                        if let Ok(pre) = std::fs::read(sidecar) {
+                            if let Some(enc_name) = chosen_enc.header_value() {
+                                headers.insert("content-encoding".into(), enc_name.into());
+                            }
+                            headers.insert("content-length".into(), pre.len().to_string());
+                            return Some(FastStaticResponse {
+                                status: 200,
+                                headers,
+                                body: Bytes::from(pre),
+                            });
                         }
-                        headers.insert("content-length".into(), pre.len().to_string());
-                        return Some(FastStaticResponse {
-                            status: 200,
-                            headers,
-                            body: Bytes::from(pre),
-                        });
                     }
                 }
             }
-        }
 
-        if raw_bytes.len() >= compression.min_size_bytes && is_compressible_mime(mime) {
-            if let Ok(compressed) = compress_bytes(&raw_bytes, chosen_enc, compression.level) {
-                if compressed.len() < raw_bytes.len() {
-                    if let Some(enc_name) = chosen_enc.header_value() {
-                        headers.insert("content-encoding".into(), enc_name.into());
+            if raw_bytes.len() >= compression.min_size_bytes {
+                if let Ok(compressed) = compress_bytes(&raw_bytes, chosen_enc, compression.level) {
+                    if compressed.len() < raw_bytes.len() {
+                        if let Some(enc_name) = chosen_enc.header_value() {
+                            headers.insert("content-encoding".into(), enc_name.into());
+                        }
+                        headers.insert("content-length".into(), compressed.len().to_string());
+                        return Some(FastStaticResponse {
+                            status: 200,
+                            headers,
+                            body: Bytes::from(compressed),
+                        });
                     }
-                    headers.insert("content-length".into(), compressed.len().to_string());
-                    return Some(FastStaticResponse {
-                        status: 200,
-                        headers,
-                        body: Bytes::from(compressed),
-                    });
                 }
             }
         }
@@ -417,58 +694,19 @@ fn serve_cached_asset(
     }
 
     let accept_enc = header_ci(req_headers, "accept-encoding");
-    let chosen_enc = negotiate_encoding(accept_enc, compression);
-
-    if let Some(slot_idx) = encoding_slot_index(chosen_enc) {
+    if compression.enabled && is_compressible_mime(asset.mime) {
         headers.insert("vary".into(), "Accept-Encoding".into());
-        if let Some((ref cached_bytes, enc_name)) = asset.compressed.read()[slot_idx] {
-            headers.insert("content-encoding".into(), enc_name.into());
-            headers.insert("content-length".into(), cached_bytes.len().to_string());
-            return FastStaticResponse {
-                status: 200,
-                headers,
-                body: cached_bytes.clone(),
-            };
-        }
-
-        if compression.precompressed_files {
-            if let Some(ext) = chosen_enc.file_extension() {
-                let sidecar = PathBuf::from(format!("{}.{}", file_path.display(), ext));
-                if sidecar.is_file() {
-                    if let Ok(pre) = std::fs::read(sidecar) {
-                        let enc_name = chosen_enc.header_value().unwrap_or(ext);
-                        let bytes = Bytes::from(pre);
-                        asset.compressed.write()[slot_idx] = Some((bytes.clone(), enc_name));
-                        headers.insert("content-encoding".into(), enc_name.into());
-                        headers.insert("content-length".into(), bytes.len().to_string());
-                        return FastStaticResponse {
-                            status: 200,
-                            headers,
-                            body: bytes,
-                        };
-                    }
-                }
-            }
-        }
-
-        if asset.raw_bytes.len() >= compression.min_size_bytes
-            && is_compressible_mime(asset.mime)
-        {
-            if let Ok(compressed) = compress_bytes(&asset.raw_bytes, chosen_enc, compression.level)
+        for chosen_enc in negotiate_encodings_ordered(accept_enc, compression) {
+            if let Some((bytes, enc_name, _)) =
+                resolve_cached_variant(file_path, asset, chosen_enc, compression)
             {
-                if compressed.len() < asset.raw_bytes.len() {
-                    if let Some(enc_name) = chosen_enc.header_value() {
-                        let bytes = Bytes::from(compressed);
-                        asset.compressed.write()[slot_idx] = Some((bytes.clone(), enc_name));
-                        headers.insert("content-encoding".into(), enc_name.into());
-                        headers.insert("content-length".into(), bytes.len().to_string());
-                        return FastStaticResponse {
-                            status: 200,
-                            headers,
-                            body: bytes,
-                        };
-                    }
-                }
+                headers.insert("content-encoding".into(), enc_name.into());
+                headers.insert("content-length".into(), bytes.len().to_string());
+                return FastStaticResponse {
+                    status: 200,
+                    headers,
+                    body: bytes,
+                };
             }
         }
     }
@@ -479,6 +717,329 @@ fn serve_cached_asset(
         headers,
         body: asset.raw_bytes.clone(),
     }
+}
+
+/// Formats an integer into a stack buffer and wraps it in `HeaderValue` with zero heap allocation.
+#[inline]
+pub fn len_header_value(mut n: usize) -> HeaderValue {
+    if n == 0 {
+        return HeaderValue::from_static("0");
+    }
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    HeaderValue::from_bytes(&buf[pos..]).unwrap_or_else(|_| HeaderValue::from_static("0"))
+}
+
+fn serve_cached_asset_hyper(
+    file_path: &Path,
+    asset: &CachedStaticAsset,
+    method: &Method,
+    compression: &CompressionConfig,
+    req_headers: &HeaderMap,
+    prebuilt_cache_control: Option<&HeaderValue>,
+) -> HyperStaticOutcome {
+    let mut headers = asset.base_headers.clone();
+    if let Some(cc) = prebuilt_cache_control {
+        headers.insert(header::CACHE_CONTROL, cc.clone());
+    }
+
+    if is_not_modified_hyper(req_headers, &asset.etag, asset.modified_secs) {
+        return HyperStaticOutcome::Response {
+            status: StatusCode::NOT_MODIFIED,
+            headers,
+            body: Bytes::new(),
+        };
+    }
+
+    if *method == Method::HEAD {
+        headers.insert(header::CONTENT_LENGTH, asset.raw_len_hdr.clone());
+        return HyperStaticOutcome::Response {
+            status: StatusCode::OK,
+            headers,
+            body: Bytes::new(),
+        };
+    }
+
+    if let Some(range_hv) = req_headers.get(header::RANGE) {
+        if let Ok(range_hdr) = range_hv.to_str() {
+            let total = asset.raw_bytes.len();
+            if let Some((start, end)) = parse_byte_range(range_hdr, total) {
+                let slice = asset.raw_bytes.slice(start..=end);
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                    headers.insert(header::CONTENT_RANGE, cr);
+                }
+                headers.insert(header::CONTENT_LENGTH, len_header_value(slice.len()));
+                return HyperStaticOutcome::Response {
+                    status: StatusCode::PARTIAL_CONTENT,
+                    headers,
+                    body: slice,
+                };
+            } else {
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                    headers.insert(header::CONTENT_RANGE, cr);
+                }
+                return HyperStaticOutcome::Response {
+                    status: StatusCode::RANGE_NOT_SATISFIABLE,
+                    headers,
+                    body: Bytes::from_static(b"416 Range Not Satisfiable"),
+                };
+            }
+        }
+    }
+
+    let accept_enc = req_headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok());
+    if accept_enc.is_some() && compression.enabled && asset.is_compressible {
+        for chosen_enc in negotiate_encodings_ordered(accept_enc, compression) {
+            if let Some((bytes, enc_name, len_hv)) =
+                resolve_cached_variant(file_path, asset, chosen_enc, compression)
+            {
+                headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc_name));
+                headers.insert(header::CONTENT_LENGTH, len_hv);
+                return HyperStaticOutcome::Response {
+                    status: StatusCode::OK,
+                    headers,
+                    body: bytes,
+                };
+            }
+        }
+    }
+
+    headers.insert(header::CONTENT_LENGTH, asset.raw_len_hdr.clone());
+    HyperStaticOutcome::Response {
+        status: StatusCode::OK,
+        headers,
+        body: asset.raw_bytes.clone(),
+    }
+}
+
+fn resolve_cached_variant(
+    file_path: &Path,
+    asset: &CachedStaticAsset,
+    chosen_enc: ContentEncoding,
+    compression: &CompressionConfig,
+) -> Option<(Bytes, &'static str, HeaderValue)> {
+    let slot_idx = encoding_slot_index(chosen_enc)?;
+    let slot = &asset.compressed[slot_idx];
+    if let Some(existing) = slot.get() {
+        match existing {
+            CachedEncodingVariant::Ready {
+                bytes,
+                enc_name,
+                len_hdr,
+            } => return Some((bytes.clone(), *enc_name, len_hdr.clone())),
+            CachedEncodingVariant::Incompressible => return None,
+            CachedEncodingVariant::TooSmall { tested_min_size } => {
+                if asset.raw_bytes.len() < compression.min_size_bytes
+                    || compression.min_size_bytes >= *tested_min_size
+                {
+                    return None;
+                }
+                if let Ok(compressed) =
+                    compress_bytes(&asset.raw_bytes, chosen_enc, compression.level)
+                {
+                    if compressed.len() < asset.raw_bytes.len() {
+                        if let Some(enc_name) = chosen_enc.header_value() {
+                            let len_hv = len_header_value(compressed.len());
+                            return Some((Bytes::from(compressed), enc_name, len_hv));
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+    }
+
+    if compression.precompressed_files {
+        if let Some(ext) = chosen_enc.file_extension() {
+            let sidecar = PathBuf::from(format!("{}.{}", file_path.display(), ext));
+            if sidecar.is_file() && sidecar_within_parent(file_path, &sidecar) {
+                if let Ok(pre) = std::fs::read(sidecar) {
+                    let enc_name = chosen_enc.header_value().unwrap_or(ext);
+                    let len_hv = len_header_value(pre.len());
+                    let bytes = Bytes::from(pre);
+                    let _ = slot.set(CachedEncodingVariant::Ready {
+                        bytes: bytes.clone(),
+                        enc_name,
+                        len_hdr: len_hv.clone(),
+                    });
+                    return Some((bytes, enc_name, len_hv));
+                }
+            }
+        }
+    }
+
+    if asset.raw_bytes.len() >= compression.min_size_bytes {
+        if let Ok(compressed) = compress_bytes(&asset.raw_bytes, chosen_enc, compression.level) {
+            if compressed.len() < asset.raw_bytes.len() {
+                if let Some(enc_name) = chosen_enc.header_value() {
+                    let len_hv = len_header_value(compressed.len());
+                    let bytes = Bytes::from(compressed);
+                    let _ = slot.set(CachedEncodingVariant::Ready {
+                        bytes: bytes.clone(),
+                        enc_name,
+                        len_hdr: len_hv.clone(),
+                    });
+                    return Some((bytes, enc_name, len_hv));
+                }
+            }
+        }
+        let _ = slot.set(CachedEncodingVariant::Incompressible);
+    } else {
+        let _ = slot.set(CachedEncodingVariant::TooSmall {
+            tested_min_size: compression.min_size_bytes,
+        });
+    }
+    None
+}
+
+fn serve_disk_file_hyper(
+    file_path: &Path,
+    meta: &std::fs::Metadata,
+    method: &Method,
+    compression: &CompressionConfig,
+    req_headers: &HeaderMap,
+    prebuilt_cache_control: Option<&HeaderValue>,
+) -> HyperStaticOutcome {
+    let modified_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let file_len = meta.len();
+    let etag = compute_etag(file_path, file_len, modified_secs);
+    let last_modified_http = format_http_date(modified_secs);
+    let mime = guess_mime_type(file_path);
+
+    let mut headers = HeaderMap::with_capacity(6);
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&last_modified_http) {
+        headers.insert(header::LAST_MODIFIED, v);
+    }
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Some(cc) = prebuilt_cache_control {
+        headers.insert(header::CACHE_CONTROL, cc.clone());
+    }
+
+    if is_not_modified_hyper(req_headers, &etag, modified_secs) {
+        return HyperStaticOutcome::Response {
+            status: StatusCode::NOT_MODIFIED,
+            headers,
+            body: Bytes::new(),
+        };
+    }
+
+    if *method == Method::HEAD {
+        headers.insert(header::CONTENT_LENGTH, len_header_value(file_len as usize));
+        return HyperStaticOutcome::Response {
+            status: StatusCode::OK,
+            headers,
+            body: Bytes::new(),
+        };
+    }
+
+    if let Some(range_hv) = req_headers.get(header::RANGE) {
+        if let Ok(range_hdr) = range_hv.to_str() {
+            let total = file_len as usize;
+            if let Some((start, end)) = parse_byte_range(range_hdr, total) {
+                let slice_len = (end - start + 1) as u64;
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+                    headers.insert(header::CONTENT_RANGE, cr);
+                }
+                headers.insert(header::CONTENT_LENGTH, len_header_value(slice_len as usize));
+                return HyperStaticOutcome::StreamFile {
+                    status: StatusCode::PARTIAL_CONTENT,
+                    headers,
+                    path: file_path.to_path_buf(),
+                    offset: start as u64,
+                    len: slice_len,
+                };
+            } else {
+                if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                    headers.insert(header::CONTENT_RANGE, cr);
+                }
+                return HyperStaticOutcome::Response {
+                    status: StatusCode::RANGE_NOT_SATISFIABLE,
+                    headers,
+                    body: Bytes::from_static(b"416 Range Not Satisfiable"),
+                };
+            }
+        }
+    }
+
+    // Check precompressed sidecars even for large streaming files
+    let accept_enc = req_headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok());
+    if accept_enc.is_some() && compression.enabled && is_compressible_mime(mime) {
+        headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        if compression.precompressed_files {
+            for chosen_enc in negotiate_encodings_ordered(accept_enc, compression) {
+                if let Some(ext) = chosen_enc.file_extension() {
+                    let sidecar = PathBuf::from(format!("{}.{}", file_path.display(), ext));
+                    if let Ok(sc_meta) = std::fs::metadata(&sidecar) {
+                        if sc_meta.is_file() && sidecar_within_parent(file_path, &sidecar) {
+                            if let Some(enc_name) = chosen_enc.header_value() {
+                                headers.insert(
+                                    header::CONTENT_ENCODING,
+                                    HeaderValue::from_static(enc_name),
+                                );
+                            }
+                            headers.insert(
+                                header::CONTENT_LENGTH,
+                                len_header_value(sc_meta.len() as usize),
+                            );
+                            return HyperStaticOutcome::StreamFile {
+                                status: StatusCode::OK,
+                                headers,
+                                path: sidecar,
+                                offset: 0,
+                                len: sc_meta.len(),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    headers.insert(header::CONTENT_LENGTH, len_header_value(file_len as usize));
+    HyperStaticOutcome::StreamFile {
+        status: StatusCode::OK,
+        headers,
+        path: file_path.to_path_buf(),
+        offset: 0,
+        len: file_len,
+    }
+}
+
+fn is_not_modified_hyper(req_headers: &HeaderMap, etag: &str, modified_secs: u64) -> bool {
+    if let Some(inm) = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    {
+        let t = inm.trim();
+        return t == etag || t == "*";
+    }
+    if let Some(ims) = req_headers
+        .get(header::IF_MODIFIED_SINCE)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Ok(ims_dt) = DateTime::parse_from_rfc2822(ims.trim()) {
+            return (modified_secs as i64) <= ims_dt.timestamp();
+        }
+    }
+    false
 }
 
 #[inline]
@@ -573,17 +1134,20 @@ fn render_autoindex(dir: &Path, req_path: &str, cfg: &AutoIndexConfig) -> Static
                 } else {
                     format!("{} B", it.size)
                 };
+                let href_name = encode_uri_component(&it.name);
+                let disp_name = html_escape(&it.name);
                 rows.push_str(&format!(
-                    "<tr><td><a href=\"{}{}\">{}{}</a></td><td>{}</td><td>{}</td></tr>\n",
-                    it.name, slash, it.name, slash, size_str, it.modified
+                    "<tr><td><a href=\"{href_name}{slash}\">{disp_name}{slash}</a></td><td>{size_str}</td><td>{}</td></tr>\n",
+                    it.modified
                 ));
             }
+            let safe_req_path = html_escape(req_path);
             let html = format!(
-                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Index of {req_path}</title>\
+                "<!doctype html><html><head><meta charset=\"utf-8\"><title>Index of {safe_req_path}</title>\
                  <style>body{{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;padding:2rem}}\
                  table{{width:100%;border-collapse:collapse}}th,td{{text-align:left;padding:.5rem;border-bottom:1px solid #334155}}\
                  a{{color:#38bdf8;text-decoration:none}}</style></head><body>\
-                 <h1>Index of {req_path}</h1><table><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead>\
+                 <h1>Index of {safe_req_path}</h1><table><thead><tr><th>Name</th><th>Size</th><th>Modified</th></tr></thead>\
                  <tbody>{rows}</tbody></table><hr><small>Powered by Vinnetou</small></body></html>"
             );
             StaticResponse {
@@ -595,15 +1159,78 @@ fn render_autoindex(dir: &Path, req_path: &str, cfg: &AutoIndexConfig) -> Static
     }
 }
 
+fn is_within_root(root_dir: &Path, target: &Path, cache: Option<&StaticAssetCache>) -> bool {
+    let Some(canon_root) = cache
+        .and_then(|c| c.canonical_root(root_dir))
+        .or_else(|| std::fs::canonicalize(root_dir).ok())
+    else {
+        return false;
+    };
+    let Some(canon_target) = std::fs::canonicalize(target).ok() else {
+        return false;
+    };
+    canon_target.starts_with(&canon_root)
+}
+
+fn sidecar_within_parent(base_file: &Path, sidecar: &Path) -> bool {
+    if !std::fs::symlink_metadata(sidecar).is_ok_and(|m| m.file_type().is_symlink()) {
+        return true;
+    }
+    let Some(parent) = base_file.parent().and_then(|p| std::fs::canonicalize(p).ok()) else {
+        return false;
+    };
+    std::fs::canonicalize(sidecar).is_ok_and(|ct| ct.starts_with(&parent))
+}
+
+fn html_escape(input: &str) -> std::borrow::Cow<'_, str> {
+    if !input
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        return std::borrow::Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn encode_uri_component(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for &b in name.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Safely joins `request_path` onto `root_dir`, rejecting any parent-dir escapes.
 pub fn safe_resolve_path(root_dir: &Path, request_path: &str) -> Option<PathBuf> {
-    let clean = request_path.split('?').next().unwrap_or(request_path);
+    let raw_clean = request_path.split('?').next().unwrap_or(request_path);
+    let clean = vinnetou_security::percent_decode_cow(raw_clean);
     let mut rel = PathBuf::new();
     for seg in clean.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
-        if seg == ".." || seg.contains('\\') || seg.contains('\0') {
+        if seg == ".."
+            || seg.contains('\\')
+            || seg.contains('\0')
+            || seg.contains(':')
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+        {
             return None;
         }
         let p = Path::new(seg);
@@ -697,7 +1324,7 @@ fn guess_mime_type(path: &Path) -> &'static str {
     }
 }
 
-fn is_compressible_mime(mime: &str) -> bool {
+pub(crate) fn is_compressible_mime(mime: &str) -> bool {
     mime.starts_with("text/")
         || mime.contains("javascript")
         || mime.contains("json")

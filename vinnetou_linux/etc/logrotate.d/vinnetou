@@ -1,0 +1,19 @@
+/var/log/vinnetou/*.log {
+    daily
+    missingok
+    rotate 14
+    compress
+    delaycompress
+    notifempty
+    create 0640 root root
+    sharedscripts
+    postrotate
+        if [ -r /run/vinnetou/vinnetou.pid ]; then
+            kill -USR1 "$(cat /run/vinnetou/vinnetou.pid)" 2>/dev/null || true
+        elif [ -x /usr/bin/vinnetou ]; then
+            /usr/bin/vinnetou reopen-logs >/dev/null 2>&1 || true
+        elif [ -x /usr/local/bin/vinnetou ]; then
+            /usr/local/bin/vinnetou reopen-logs >/dev/null 2>&1 || true
+        fi
+    endscript
+}

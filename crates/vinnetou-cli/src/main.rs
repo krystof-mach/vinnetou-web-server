@@ -106,6 +106,9 @@ enum Commands {
         requests: usize,
         #[arg(short = 'j', long, default_value_t = 32)]
         concurrency: usize,
+        /// Optional HTTP/1.1 target URL (e.g. http://127.0.0.1:18081/) to benchmark any external server with the identical TCP Keep-Alive harness
+        #[arg(long)]
+        url: Option<String>,
     },
     /// Export the complete JSON Schema (schemars) for VinnetouConfig
     Schema {
@@ -183,12 +186,33 @@ impl RuntimeControlBridge for ServerControlBridge {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let cli = Cli::parse();
+    let requested_workers = match &cli.command {
+        Some(Commands::Start { config, .. })
+        | Some(Commands::Run { config, .. })
+        | Some(Commands::Bench { config, .. }) => load_or_default_config(config)
+            .map(|c| c.server.workers)
+            .unwrap_or(0),
+        None => load_or_default_config(&PathBuf::from("vinnetou.toml"))
+            .map(|c| c.server.workers)
+            .unwrap_or(0),
+        _ => 0,
+    };
+
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.enable_all();
+    if requested_workers > 0 {
+        rt_builder.worker_threads(requested_workers);
+    }
+    let rt = rt_builder.build().context("Failed to build Tokio runtime")?;
+    rt.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
         None => cmd_start(PathBuf::from("vinnetou.toml"), false, false).await,
         Some(Commands::Start {
@@ -216,7 +240,8 @@ async fn main() -> Result<()> {
             config,
             requests,
             concurrency,
-        }) => cmd_bench(&config, requests, concurrency).await,
+            url,
+        }) => cmd_bench(&config, requests, concurrency, url.as_deref()).await,
         Some(Commands::Schema { out }) => cmd_schema(out.as_deref()),
     }
 }
@@ -515,6 +540,31 @@ async fn cmd_start(config_path: PathBuf, no_ui: bool, foreground: bool) -> Resul
     });
 
     let mut main_shutdown_rx = shutdown_rx.clone();
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("Failed to register SIGTERM handler")?;
+
+    #[cfg(unix)]
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => {
+            res.context("Failed to listen for Ctrl+C signal")?;
+            tracing::info!("Graceful shutdown requested via Ctrl+C...");
+        }
+        _ = sigterm.recv() => {
+            tracing::info!("Graceful shutdown requested via SIGTERM...");
+        }
+        _ = async {
+            while !*main_shutdown_rx.borrow() {
+                if main_shutdown_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        } => {
+            tracing::info!("Graceful shutdown requested via Control Plane...");
+        }
+    }
+
+    #[cfg(not(unix))]
     tokio::select! {
         res = tokio::signal::ctrl_c() => {
             res.context("Failed to listen for Ctrl+C signal")?;
@@ -575,9 +625,13 @@ async fn cmd_stop(config_path: &PathBuf, admin_url: &str, token: Option<String>)
     };
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect(&host_port)
-        .await
-        .with_context(|| format!("Could not connect to running Admin UI at {host_port}"))?;
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect(&host_port),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Timed out connecting to Admin UI at {host_port}"))?
+    .with_context(|| format!("Could not connect to running Admin UI at {host_port}"))?;
     let mut req = format!(
         "POST /api/v1/shutdown HTTP/1.1\r\nHost: {host_port}\r\nContent-Length: 0\r\nConnection: close\r\n"
     );
@@ -588,7 +642,9 @@ async fn cmd_stop(config_path: &PathBuf, admin_url: &str, token: Option<String>)
     stream.write_all(req.as_bytes()).await?;
 
     let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(15), stream.read_to_end(&mut resp))
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out waiting for shutdown response from {host_port}"))??;
     let resp_str = String::from_utf8_lossy(&resp);
     if !resp_str.starts_with("HTTP/1.1 200") && !resp_str.starts_with("HTTP/1.0 200") {
         bail!("Shutdown request failed:\n{resp_str}");
@@ -656,17 +712,17 @@ async fn cmd_reload(config_path: &PathBuf, admin_url: &str, token: Option<String
         Err(_) => host_port_raw.to_string(),
     };
 
-    let payload = if cfg.server.includes.is_empty() {
-        serde_json::json!({ "raw_toml": raw_toml })
-    } else {
-        serde_json::json!({ "config": cfg })
-    };
+    let payload = serde_json::json!({ "raw_toml": raw_toml });
     let body = serde_json::to_vec(&payload)?;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut stream = tokio::net::TcpStream::connect(&host_port)
-        .await
-        .with_context(|| format!("Could not connect to running Admin UI at {host_port}"))?;
+    let mut stream = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect(&host_port),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("Timed out connecting to Admin UI at {host_port}"))?
+    .with_context(|| format!("Could not connect to running Admin UI at {host_port}"))?;
     let mut req = format!(
         "PUT /api/v1/config HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
@@ -679,7 +735,9 @@ async fn cmd_reload(config_path: &PathBuf, admin_url: &str, token: Option<String
     stream.write_all(&body).await?;
 
     let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(15), stream.read_to_end(&mut resp))
+        .await
+        .map_err(|_| anyhow::anyhow!("Timed out waiting for reload response from {host_port}"))??;
     let resp_str = String::from_utf8_lossy(&resp);
     if !resp_str.starts_with("HTTP/1.1 200") && !resp_str.starts_with("HTTP/1.0 200") {
         bail!("Hot-reload failed:\n{resp_str}");
@@ -797,7 +855,31 @@ fn cmd_migrate_apache(input: &PathBuf, out: Option<&std::path::Path>) -> Result<
     Ok(())
 }
 
-async fn cmd_bench(config_path: &PathBuf, requests: usize, concurrency: usize) -> Result<()> {
+async fn cmd_bench(
+    config_path: &PathBuf,
+    requests: usize,
+    concurrency: usize,
+    external_url: Option<&str>,
+) -> Result<()> {
+    if let Some(raw_url) = external_url {
+        let trimmed = raw_url.trim();
+        let after_scheme = trimmed
+            .strip_prefix("http://")
+            .ok_or_else(|| anyhow::anyhow!("--url only supports plain http:// URLs, got '{trimmed}'"))?;
+        let (host_port, path_part) = match after_scheme.split_once('/') {
+            Some((hp, rest)) => (hp, format!("/{rest}")),
+            None => (after_scheme, "/".to_string()),
+        };
+        let addr = if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{host_port}:80")
+        };
+        println!("=== Vinnetou HTTP/1.1 Keep-Alive External Target Benchmark ===");
+        let label = format!("[Live TCP HTTP/1.1 Keep-Alive -> {trimmed}]");
+        return run_live_tcp_bench(&label, &addr, host_port, &path_part, requests, concurrency).await;
+    }
+
     anchor_working_dir(config_path);
     let mut cfg = load_or_default_config(config_path)?;
     cfg.observability.access_log.enabled = false;
@@ -901,79 +983,173 @@ async fn cmd_bench(config_path: &PathBuf, requests: usize, concurrency: usize) -
         }
     });
 
+    let bind_addr = format!("127.0.0.1:{tcp_port}");
     for _ in 0..40 {
-        if tokio::net::TcpStream::connect(("127.0.0.1", tcp_port))
-            .await
-            .is_ok()
-        {
+        if tokio::net::TcpStream::connect(&bind_addr).await.is_ok() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
 
-    let tcp_start = Instant::now();
-    let mut tcp_handles = Vec::with_capacity(concurrency);
-    let req_wire = format!("GET / HTTP/1.1\r\nHost: localhost:{tcp_port}\r\nConnection: keep-alive\r\n\r\n");
-    for _ in 0..concurrency {
-        let req_bytes = req_wire.clone().into_bytes();
-        tcp_handles.push(tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut lats = Vec::with_capacity(per_worker);
-            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", tcp_port)).await?;
-            let _ = stream.set_nodelay(true);
-            let mut buf = [0u8; 8192];
-            let mut acc = Vec::with_capacity(1024);
-            for _ in 0..per_worker {
-                let t0 = Instant::now();
-                stream.write_all(&req_bytes).await?;
-                acc.clear();
-                let mut content_len: Option<usize> = None;
-                let mut header_end: Option<usize> = None;
-                loop {
-                    let n = stream.read(&mut buf).await?;
-                    if n == 0 {
+    let host_hdr = format!("localhost:{tcp_port}");
+    let res = run_live_tcp_bench(
+        "[2/2] Live TCP HTTP/1.1 Keep-Alive:",
+        &bind_addr,
+        &host_hdr,
+        "/",
+        requests,
+        concurrency,
+    )
+    .await;
+
+    let _ = sd_tx.send(true);
+    srv_task.abort();
+    res
+}
+
+async fn run_live_tcp_bench(
+    label: &str,
+    addr: &str,
+    host_header: &str,
+    path: &str,
+    requests: usize,
+    concurrency: usize,
+) -> Result<()> {
+    let conc = concurrency.max(1);
+    let per_worker = (requests / conc).max(1);
+    let total = per_worker * conc;
+    let req_wire = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: keep-alive\r\n\r\n"
+    )
+    .into_bytes();
+
+    async fn one_http1_req(
+        stream: &mut tokio::net::TcpStream,
+        addr: &str,
+        req_bytes: &[u8],
+        buf: &mut [u8; 8192],
+        acc: &mut Vec<u8>,
+    ) -> Result<bool> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut retried = false;
+        loop {
+            if stream.write_all(req_bytes).await.is_err() && !retried {
+                retried = true;
+                *stream = tokio::net::TcpStream::connect(addr).await?;
+                let _ = stream.set_nodelay(true);
+                stream.write_all(req_bytes).await?;
+            }
+            acc.clear();
+            let mut content_len: Option<usize> = None;
+            let mut is_chunked = false;
+            let mut header_end: Option<usize> = None;
+            let mut closed_empty = false;
+            loop {
+                let n = match stream.read(buf).await {
+                    Ok(n) => n,
+                    Err(_) if !retried && acc.is_empty() => {
+                        closed_empty = true;
                         break;
                     }
-                    acc.extend_from_slice(&buf[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
-                            let hend = pos + 4;
-                            header_end = Some(hend);
-                            let head_str = String::from_utf8_lossy(&acc[..pos]);
-                            for line in head_str.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.trim().eq_ignore_ascii_case("content-length") {
-                                        content_len = v.trim().parse::<usize>().ok();
-                                    }
+                    Err(e) => return Err(e.into()),
+                };
+                if n == 0 {
+                    if acc.is_empty() && !retried {
+                        closed_empty = true;
+                    }
+                    break;
+                }
+                acc.extend_from_slice(&buf[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hend = pos + 4;
+                        header_end = Some(hend);
+                        let head_str = String::from_utf8_lossy(&acc[..pos]);
+                        for line in head_str.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let kt = k.trim();
+                                let vt = v.trim();
+                                if kt.eq_ignore_ascii_case("content-length") {
+                                    content_len = vt.parse::<usize>().ok();
+                                } else if kt.eq_ignore_ascii_case("transfer-encoding")
+                                    && vt.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
                                 }
-                            }
-                            if let Some(cl) = content_len {
-                                if acc.len() >= hend + cl {
-                                    break;
-                                }
-                            } else {
-                                break;
                             }
                         }
-                    } else if let (Some(hend), Some(cl)) = (header_end, content_len) {
-                        if acc.len() >= hend + cl {
+                        if let Some(cl) = content_len {
+                            if acc.len() >= hend + cl {
+                                break;
+                            }
+                        } else if is_chunked {
+                            if acc[hend..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                                break;
+                            }
+                        } else {
                             break;
                         }
                     }
+                } else if let Some(hend) = header_end {
+                    if let Some(cl) = content_len {
+                        if acc.len() >= hend + cl {
+                            break;
+                        }
+                    } else if is_chunked && acc[hend..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+            if closed_empty && !retried {
+                retried = true;
+                *stream = tokio::net::TcpStream::connect(addr).await?;
+                let _ = stream.set_nodelay(true);
+                continue;
+            }
+            let ok = acc.starts_with(b"HTTP/1.1 200") || acc.starts_with(b"HTTP/1.0 200");
+            return Ok(ok);
+        }
+    }
+
+    // Barrier ensures TCP connect + 8 warmup requests finish BEFORE the steady-state timer starts
+    let start_barrier = Arc::new(tokio::sync::Barrier::new(conc + 1));
+    let mut tcp_handles = Vec::with_capacity(conc);
+    for _ in 0..conc {
+        let req_bytes = req_wire.clone();
+        let addr_owned = addr.to_string();
+        let barrier = Arc::clone(&start_barrier);
+        tcp_handles.push(tokio::spawn(async move {
+            let mut lats = Vec::with_capacity(per_worker);
+            let mut ok_cnt = 0usize;
+            let mut stream = tokio::net::TcpStream::connect(&addr_owned).await?;
+            let _ = stream.set_nodelay(true);
+            let mut buf = [0u8; 8192];
+            let mut acc = Vec::with_capacity(1024);
+            for _ in 0..8 {
+                let _ = one_http1_req(&mut stream, &addr_owned, &req_bytes, &mut buf, &mut acc).await?;
+            }
+            barrier.wait().await;
+            for _ in 0..per_worker {
+                let t0 = Instant::now();
+                if one_http1_req(&mut stream, &addr_owned, &req_bytes, &mut buf, &mut acc).await? {
+                    ok_cnt += 1;
                 }
                 lats.push(t0.elapsed().as_micros() as u64);
             }
-            Ok::<Vec<u64>, anyhow::Error>(lats)
+            Ok::<(Vec<u64>, usize), anyhow::Error>((lats, ok_cnt))
         }));
     }
 
+    start_barrier.wait().await;
+    let tcp_start = Instant::now();
     let mut tcp_lats = Vec::with_capacity(total);
+    let mut ok_count = 0usize;
     for h in tcp_handles {
-        tcp_lats.extend(h.await??);
+        let (lats, ok) = h.await??;
+        tcp_lats.extend(lats);
+        ok_count += ok;
     }
     let tcp_elapsed = tcp_start.elapsed();
-    let _ = sd_tx.send(true);
-    srv_task.abort();
 
     tcp_lats.sort_unstable();
     let tp50 = tcp_lats.get(tcp_lats.len() / 2).copied().unwrap_or(0);
@@ -987,8 +1163,8 @@ async fn cmd_bench(config_path: &PathBuf, requests: usize, concurrency: usize) -
         .unwrap_or(0);
     let trps = total as f64 / tcp_elapsed.as_secs_f64().max(0.0001);
 
-    println!("[2/2] Live TCP HTTP/1.1 Keep-Alive:");
-    println!("  Requests:    {total} (concurrency={concurrency})");
+    println!("{label}");
+    println!("  Requests:    {total} (concurrency={conc}, 2xx={ok_count})");
     println!("  Elapsed:     {:.3}s", tcp_elapsed.as_secs_f64());
     println!("  Throughput:  {trps:.1} req/s");
     println!("  Latency p50: {tp50} us | p95: {tp95} us | p99: {tp99} us");

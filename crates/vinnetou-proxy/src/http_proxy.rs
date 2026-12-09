@@ -15,7 +15,48 @@ use vinnetou_core::{Result, VinnetouError};
 pub struct ProxiedResponse {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
+    pub set_cookies: Vec<String>,
     pub body: Vec<u8>,
+}
+
+#[inline]
+pub(crate) fn has_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+pub(crate) fn insert_proxied_header(
+    headers: &mut BTreeMap<String, String>,
+    set_cookies: &mut Vec<String>,
+    name: String,
+    val: String,
+) {
+    if has_crlf_or_nul(&name) || has_crlf_or_nul(&val) {
+        return;
+    }
+    if name == "set-cookie" {
+        set_cookies.push(val.clone());
+        headers.insert(name, val);
+    } else if matches!(
+        name.as_str(),
+        "content-length"
+            | "content-type"
+            | "location"
+            | "etag"
+            | "last-modified"
+            | "server"
+            | "date"
+            | "status"
+    ) {
+        headers.insert(name, val);
+    } else {
+        headers
+            .entry(name)
+            .and_modify(|existing| {
+                existing.push_str(", ");
+                existing.push_str(&val);
+            })
+            .or_insert(val);
+    }
 }
 
 /// Returns true if the request carries standard WebSocket `Upgrade: websocket` headers.
@@ -224,46 +265,76 @@ fn build_http1_request(
     body: &[u8],
     keepalive: bool,
 ) -> Vec<u8> {
-    let mut req_buf = Vec::with_capacity(512 + body.len());
-    req_buf.extend_from_slice(format!("{method} {uri} HTTP/1.1\r\n").as_bytes());
-    let host_val = if preserve_host && !orig_host.is_empty() {
+    use std::io::Write;
+    let safe_method = if has_crlf_or_nul(method) { "GET" } else { method };
+    let safe_uri = if has_crlf_or_nul(uri) { "/" } else { uri };
+    let host_candidate = if preserve_host && !orig_host.is_empty() {
         orig_host
     } else {
         addr
     };
-    req_buf.extend_from_slice(format!("Host: {host_val}\r\n").as_bytes());
+    let host_val = if has_crlf_or_nul(host_candidate) {
+        addr
+    } else {
+        host_candidate
+    };
+
+    let conn_nominated: Vec<&str> = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, v)| v.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut req_buf = Vec::with_capacity(512 + body.len());
+    req_buf.extend_from_slice(safe_method.as_bytes());
+    req_buf.push(b' ');
+    req_buf.extend_from_slice(safe_uri.as_bytes());
+    req_buf.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    req_buf.extend_from_slice(host_val.as_bytes());
+    req_buf.extend_from_slice(b"\r\n");
 
     for (k, v) in headers {
+        if has_crlf_or_nul(k) || has_crlf_or_nul(v) {
+            continue;
+        }
         if is_hop_by_hop_header(k)
+            || conn_nominated.iter().any(|h| k.eq_ignore_ascii_case(h))
             || k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("content-length")
         {
             continue;
         }
-        req_buf.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        req_buf.extend_from_slice(k.as_bytes());
+        req_buf.extend_from_slice(b": ");
+        req_buf.extend_from_slice(v.as_bytes());
+        req_buf.extend_from_slice(b"\r\n");
     }
 
-    let xff = match headers
+    req_buf.extend_from_slice(b"X-Forwarded-For: ");
+    if let Some(prev) = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for"))
         .map(|(_, v)| v.as_str())
+        .filter(|v| !has_crlf_or_nul(v))
     {
-        Some(prev) => format!("{prev}, {client_ip}"),
-        None => client_ip.to_string(),
-    };
-    req_buf.extend_from_slice(format!("X-Forwarded-For: {xff}\r\n").as_bytes());
-    req_buf.extend_from_slice(
-        format!(
-            "X-Forwarded-Proto: {}\r\n",
-            if is_tls { "https" } else { "http" }
-        )
-        .as_bytes(),
-    );
-    if !orig_host.is_empty() {
-        req_buf.extend_from_slice(format!("X-Forwarded-Host: {orig_host}\r\n").as_bytes());
+        let _ = write!(req_buf, "{prev}, {client_ip}\r\n");
+    } else {
+        let _ = write!(req_buf, "{client_ip}\r\n");
     }
-    if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
-        req_buf.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    req_buf.extend_from_slice(if is_tls {
+        b"X-Forwarded-Proto: https\r\n"
+    } else {
+        b"X-Forwarded-Proto: http\r\n"
+    });
+    if !orig_host.is_empty() && !has_crlf_or_nul(orig_host) {
+        req_buf.extend_from_slice(b"X-Forwarded-Host: ");
+        req_buf.extend_from_slice(orig_host.as_bytes());
+        req_buf.extend_from_slice(b"\r\n");
+    }
+    if !body.is_empty() || matches!(safe_method, "POST" | "PUT" | "PATCH") {
+        let _ = write!(req_buf, "Content-Length: {}\r\n", body.len());
     }
     if keepalive {
         req_buf.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
@@ -288,70 +359,85 @@ async fn send_and_read_on_stream(
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 8192];
 
-    let (body_offset, status, headers, is_chunked, content_length, mut can_reuse) = loop {
-        let n = stream
-            .read(&mut tmp)
-            .await
-            .map_err(|e| VinnetouError::Proxy(format!("Upstream read error from {addr}: {e}")))?;
-        if n == 0 {
-            if buf.is_empty() {
-                return Err(VinnetouError::Proxy(format!(
-                    "Upstream {addr} closed connection before sending response"
-                )));
-            }
-            break parse_head_only(&buf)?;
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        let mut headers_buf = [httparse::EMPTY_HEADER; 64];
-        let mut parsed = httparse::Response::new(&mut headers_buf);
-        match parsed.parse(&buf) {
-            Ok(httparse::Status::Complete(offset)) => {
-                let status = parsed.code.unwrap_or(502);
-                let is_http10 = parsed.version == Some(0);
-                let mut headers = BTreeMap::new();
-                let mut is_chunked = false;
-                let mut content_length = None;
-                let mut conn_close = false;
-                let mut conn_keepalive = false;
-
-                for h in parsed.headers.iter() {
-                    let name = h.name.to_ascii_lowercase();
-                    let val = String::from_utf8_lossy(h.value).to_string();
-                    if name == "connection" {
-                        let lower_v = val.to_ascii_lowercase();
-                        if lower_v.contains("close") {
-                            conn_close = true;
-                        }
-                        if lower_v.contains("keep-alive") {
-                            conn_keepalive = true;
-                        }
-                    }
-                    if name == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                        is_chunked = true;
-                        continue;
-                    }
-                    if name == "content-length" {
-                        if let Ok(len) = val.trim().parse::<usize>() {
-                            content_length = Some(len);
-                        }
-                    }
-                    if is_hop_by_hop_header(&name) {
-                        continue;
-                    }
-                    headers.insert(name, val);
+    let (body_offset, status, headers, set_cookies, is_chunked, content_length, mut can_reuse) =
+        loop {
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| VinnetouError::Proxy(format!("Upstream read error from {addr}: {e}")))?;
+            if n == 0 {
+                if buf.is_empty() {
+                    return Err(VinnetouError::Proxy(format!(
+                        "Upstream {addr} closed connection before sending response"
+                    )));
                 }
+                break parse_head_only(&buf)?;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            let mut headers_buf = [httparse::EMPTY_HEADER; 64];
+            let mut parsed = httparse::Response::new(&mut headers_buf);
+            match parsed.parse(&buf) {
+                Ok(httparse::Status::Complete(offset)) => {
+                    let status = parsed.code.unwrap_or(502);
+                    let is_http10 = parsed.version == Some(0);
+                    let mut headers = BTreeMap::new();
+                    let mut set_cookies = Vec::new();
+                    let mut is_chunked = false;
+                    let mut content_length = None;
+                    let mut conn_close = false;
+                    let mut conn_keepalive = false;
 
-                let can_reuse = !conn_close && (!is_http10 || conn_keepalive);
-                break (offset, status, headers, is_chunked, content_length, can_reuse);
+                    for h in parsed.headers.iter() {
+                        let name = h.name.to_ascii_lowercase();
+                        let val = String::from_utf8_lossy(h.value).to_string();
+                        if name == "connection" {
+                            let lower_v = val.to_ascii_lowercase();
+                            if lower_v.contains("close") {
+                                conn_close = true;
+                            }
+                            if lower_v.contains("keep-alive") {
+                                conn_keepalive = true;
+                            }
+                        }
+                        if name == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                            is_chunked = true;
+                            continue;
+                        }
+                        if name == "content-length" {
+                            if let Ok(len) = val.trim().parse::<usize>() {
+                                content_length = Some(len);
+                            }
+                        }
+                        if is_hop_by_hop_header(&name) {
+                            continue;
+                        }
+                        insert_proxied_header(&mut headers, &mut set_cookies, name, val);
+                    }
+
+                    let mut can_reuse = !conn_close && (!is_http10 || conn_keepalive);
+                    if is_chunked && content_length.is_some() {
+                        headers.remove("content-length");
+                        content_length = None;
+                        can_reuse = false;
+                    }
+                    break (
+                        offset,
+                        status,
+                        headers,
+                        set_cookies,
+                        is_chunked,
+                        content_length,
+                        can_reuse,
+                    );
+                }
+                Ok(httparse::Status::Partial) => continue,
+                Err(e) => {
+                    return Err(VinnetouError::Proxy(format!(
+                        "Malformed upstream HTTP response: {e}"
+                    )));
+                }
             }
-            Ok(httparse::Status::Partial) => continue,
-            Err(e) => {
-                return Err(VinnetouError::Proxy(format!(
-                    "Malformed upstream HTTP response: {e}"
-                )));
-            }
-        }
-    };
+        };
 
     let no_body = method.eq_ignore_ascii_case("HEAD")
         || (100..200).contains(&status)
@@ -359,10 +445,16 @@ async fn send_and_read_on_stream(
         || status == 304;
 
     let body = if no_body {
+        if buf.len() > body_offset {
+            can_reuse = false;
+        }
         Vec::new()
     } else if is_chunked {
         loop {
-            if let Some(decoded) = try_decode_chunked_complete(&buf[body_offset..])? {
+            if let Some((decoded, consumed)) = try_decode_chunked_complete(&buf[body_offset..])? {
+                if buf.len() > body_offset + consumed {
+                    can_reuse = false;
+                }
                 break decoded;
             }
             let n = stream.read(&mut tmp).await.map_err(|e| {
@@ -387,6 +479,9 @@ async fn send_and_read_on_stream(
             }
             buf.extend_from_slice(&tmp[..n]);
         }
+        if buf.len() > target_end {
+            can_reuse = false;
+        }
         buf[body_offset..target_end].to_vec()
     } else {
         can_reuse = false;
@@ -401,21 +496,32 @@ async fn send_and_read_on_stream(
         ProxiedResponse {
             status,
             headers,
+            set_cookies,
             body,
         },
         can_reuse,
     ))
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_head_only(
     buf: &[u8],
-) -> Result<(usize, u16, BTreeMap<String, String>, bool, Option<usize>, bool)> {
+) -> Result<(
+    usize,
+    u16,
+    BTreeMap<String, String>,
+    Vec<String>,
+    bool,
+    Option<usize>,
+    bool,
+)> {
     let mut headers_buf = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Response::new(&mut headers_buf);
     match parsed.parse(buf) {
         Ok(httparse::Status::Complete(offset)) => {
             let status = parsed.code.unwrap_or(502);
             let mut headers = BTreeMap::new();
+            let mut set_cookies = Vec::new();
             let mut is_chunked = false;
             let mut content_length = None;
             for h in parsed.headers.iter() {
@@ -431,9 +537,21 @@ fn parse_head_only(
                 if is_hop_by_hop_header(&name) {
                     continue;
                 }
-                headers.insert(name, val);
+                insert_proxied_header(&mut headers, &mut set_cookies, name, val);
             }
-            Ok((offset, status, headers, is_chunked, content_length, false))
+            if is_chunked && content_length.is_some() {
+                headers.remove("content-length");
+                content_length = None;
+            }
+            Ok((
+                offset,
+                status,
+                headers,
+                set_cookies,
+                is_chunked,
+                content_length,
+                false,
+            ))
         }
         Ok(httparse::Status::Partial) => Err(VinnetouError::Proxy(
             "Incomplete HTTP response from upstream".into(),
@@ -444,7 +562,7 @@ fn parse_head_only(
     }
 }
 
-fn try_decode_chunked_complete(raw: &[u8]) -> Result<Option<Vec<u8>>> {
+fn try_decode_chunked_complete(raw: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
     let mut out = Vec::new();
     let mut pos = 0;
     loop {
@@ -457,17 +575,169 @@ fn try_decode_chunked_complete(raw: &[u8]) -> Result<Option<Vec<u8>>> {
             .map_err(|_| VinnetouError::Proxy("Invalid chunked encoding size".into()))?;
         pos += crlf + 2;
         if chunk_len == 0 {
-            if raw[pos..].windows(2).any(|w| w == b"\r\n") || pos + 2 <= raw.len() {
-                return Ok(Some(out));
+            if raw.len() < pos + 2 {
+                return Ok(None);
+            }
+            if &raw[pos..pos + 2] == b"\r\n" {
+                return Ok(Some((out, pos + 2)));
+            }
+            if let Some(rel_end) = raw[pos..].windows(4).position(|w| w == b"\r\n\r\n") {
+                return Ok(Some((out, pos + rel_end + 4)));
             }
             return Ok(None);
         }
-        if pos + chunk_len + 2 > raw.len() {
+        if pos.saturating_add(chunk_len).saturating_add(2) > raw.len() {
             return Ok(None);
+        }
+        if &raw[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+            return Err(VinnetouError::Proxy("Malformed chunked CRLF terminator".into()));
         }
         out.extend_from_slice(&raw[pos..pos + chunk_len]);
         pos += chunk_len + 2;
     }
+}
+
+/// Connects to an upstream server and performs an HTTP/1.1 WebSocket upgrade handshake,
+/// returning `(stream, status, headers, set_cookies, leftover_bytes)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_websocket_upstream(
+    registry: &BalancerRegistry,
+    upstream_or_addr: &str,
+    client_ip: IpAddr,
+    is_tls: bool,
+    uri: &str,
+    orig_host: &str,
+    preserve_host: bool,
+    headers: &BTreeMap<String, String>,
+) -> Result<(TcpStream, u16, BTreeMap<String, String>, Vec<String>, Vec<u8>)> {
+    let (addr, connect_timeout, req_timeout) = if let Some(pool) = registry.get(upstream_or_addr) {
+        let lease = pool
+            .select_backend(client_ip, &[])
+            .ok_or_else(|| {
+                VinnetouError::Proxy(format!(
+                    "No healthy WebSocket backends available in pool '{}'",
+                    pool.config.name
+                ))
+            })?;
+        (
+            lease.node.address.clone(),
+            Duration::from_millis(pool.config.connect_timeout_ms.max(100)),
+            Duration::from_millis(pool.config.request_timeout_ms.max(500)),
+        )
+    } else {
+        let clean = upstream_or_addr
+            .strip_prefix("http://")
+            .or_else(|| upstream_or_addr.strip_prefix("https://"))
+            .or_else(|| upstream_or_addr.strip_prefix("ws://"))
+            .or_else(|| upstream_or_addr.strip_prefix("wss://"))
+            .unwrap_or(upstream_or_addr)
+            .to_string();
+        (clean, Duration::from_secs(3), Duration::from_secs(15))
+    };
+
+    let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr))
+        .await
+        .map_err(|_| VinnetouError::Proxy(format!("WebSocket connect timeout to {addr}")))?
+        .map_err(|e| VinnetouError::Proxy(format!("WebSocket connect failed to {addr}: {e}")))?;
+    let _ = stream.set_nodelay(true);
+
+    let safe_uri = if has_crlf_or_nul(uri) { "/" } else { uri };
+    let host_candidate = if preserve_host && !orig_host.is_empty() {
+        orig_host
+    } else {
+        &addr
+    };
+    let host_val = if has_crlf_or_nul(host_candidate) {
+        &addr
+    } else {
+        host_candidate
+    };
+
+    let mut req = format!("GET {safe_uri} HTTP/1.1\r\nHost: {host_val}\r\n");
+    for (k, v) in headers {
+        if has_crlf_or_nul(k) || has_crlf_or_nul(v) {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("upgrade")
+            || k.eq_ignore_ascii_case("content-length")
+        {
+            continue;
+        }
+        req.push_str(k);
+        req.push_str(": ");
+        req.push_str(v);
+        req.push_str("\r\n");
+    }
+    req.push_str(&format!("X-Forwarded-For: {client_ip}\r\n"));
+    req.push_str(if is_tls {
+        "X-Forwarded-Proto: https\r\n"
+    } else {
+        "X-Forwarded-Proto: http\r\n"
+    });
+    if !orig_host.is_empty() && !has_crlf_or_nul(orig_host) {
+        req.push_str(&format!("X-Forwarded-Host: {orig_host}\r\n"));
+    }
+    req.push_str("Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| VinnetouError::Proxy(format!("WebSocket handshake write error: {e}")))?;
+
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 4096];
+    let handshake_res = tokio::time::timeout(req_timeout, async {
+        loop {
+            let n = stream.read(&mut tmp).await.map_err(|e| {
+                VinnetouError::Proxy(format!("WebSocket handshake read error: {e}"))
+            })?;
+            if n == 0 {
+                return Err(VinnetouError::Proxy(
+                    "Upstream closed connection during WebSocket handshake".into(),
+                ));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() > 16_384 {
+                return Err(VinnetouError::Proxy(
+                    "WebSocket upstream handshake headers exceeded 16 KiB".into(),
+                ));
+            }
+            let mut headers_buf = [httparse::EMPTY_HEADER; 64];
+            let mut parsed = httparse::Response::new(&mut headers_buf);
+            match parsed.parse(&buf) {
+                Ok(httparse::Status::Complete(offset)) => {
+                    let status = parsed.code.unwrap_or(502);
+                    let mut resp_headers = BTreeMap::new();
+                    let mut set_cookies = Vec::new();
+                    for h in parsed.headers.iter() {
+                        let name = h.name.to_ascii_lowercase();
+                        let val = String::from_utf8_lossy(h.value).to_string();
+                        insert_proxied_header(&mut resp_headers, &mut set_cookies, name, val);
+                    }
+                    let leftover = buf[offset..].to_vec();
+                    return Ok((status, resp_headers, set_cookies, leftover));
+                }
+                Ok(httparse::Status::Partial) => continue,
+                Err(e) => {
+                    return Err(VinnetouError::Proxy(format!(
+                        "Malformed WebSocket upstream response: {e}"
+                    )));
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| VinnetouError::Proxy("WebSocket upstream handshake timed out".into()))??;
+
+    Ok((
+        stream,
+        handshake_res.0,
+        handshake_res.1,
+        handshake_res.2,
+        handshake_res.3,
+    ))
 }
 
 /// Bidirectional WebSocket tunnel after upgrading an incoming client stream to an upstream server.
@@ -503,6 +773,7 @@ pub fn parse_http1_response(raw: &[u8]) -> Result<ProxiedResponse> {
 
     let status = parsed.code.unwrap_or(502);
     let mut headers = BTreeMap::new();
+    let mut set_cookies = Vec::new();
     let mut is_chunked = false;
     for h in parsed.headers.iter() {
         let name = h.name.to_ascii_lowercase();
@@ -514,7 +785,10 @@ pub fn parse_http1_response(raw: &[u8]) -> Result<ProxiedResponse> {
         if is_hop_by_hop_header(&name) {
             continue;
         }
-        headers.insert(name, val);
+        insert_proxied_header(&mut headers, &mut set_cookies, name, val);
+    }
+    if is_chunked {
+        headers.remove("content-length");
     }
 
     let raw_body = &raw[body_offset..];
@@ -527,6 +801,7 @@ pub fn parse_http1_response(raw: &[u8]) -> Result<ProxiedResponse> {
     Ok(ProxiedResponse {
         status,
         headers,
+        set_cookies,
         body,
     })
 }

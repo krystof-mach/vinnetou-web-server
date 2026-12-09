@@ -1,16 +1,19 @@
-# Vinnetou Export — Ready-to-Deploy Windows, Linux & macOS Distribution
+# Vinnetou Export (V1.1.0) — Ready-to-Deploy Windows, Linux & macOS Distribution
 
-This folder contains the self-contained, release-optimized binaries for **Windows** (`vinnetou.exe`), **Linux x86_64** (`vinnetou-linux-x86_64`, statically linked via musl), **macOS Apple Silicon** (`vinnetou-macos-arm64`), and **macOS Intel** (`vinnetou-macos-x86_64`), complete with the embedded Control Plane Web GUI, default configuration, JSON Schema, starter `.vpkg` plugin, and Windows installation scripts.
+This folder contains the self-contained, release-optimized **V1.1.0** binaries and Linux packages for **Windows** (`vinnetou.exe`), **Linux x86_64** (`vinnetou-linux-x86_64` static musl + `install.sh` + `vinnetou-1.1.0-1-x86_64.pkg.tar.zst` Arch package), **macOS Apple Silicon** (`vinnetou-macos-arm64`), and **macOS Intel** (`vinnetou-macos-x86_64`).
 
 ## Contents
-- `vinnetou.exe` — Standalone Windows x86_64 single binary (supports direct double-click launch with zero arguments).
-- `vinnetou-linux-x86_64` — Standalone statically-linked Linux x86_64 ELF64 binary (zero shared library dependencies; works on Ubuntu, Debian, Alpine, Fedora, Arch).
+- `vinnetou.exe` — Standalone Windows x86_64 single binary (v1.1.0).
+- `vinnetou-1.1.0-1-x86_64.pkg.tar.zst` — Official Arch Linux package (`/usr/bin/vinnetou`, `vinnetou.service`, `tmpfiles.d`, `/etc/vinnetou/vinnetou.toml`).
+- `vinnetou-linux-x86_64` — Standalone statically-linked Linux x86_64 ELF64 binary (v1.1.0, zero shared library dependencies).
+- `install.sh` — Strict POSIX `/bin/sh` General Linux installer (works with `sudo sh install.sh`, `sudo ./install.sh`, or `curl | sudo sh`; auto-detects or downloads binary via `--url`, installs `/usr/local/bin/vinnetou`, FHS layout, `vinnetou.service`, `tmpfiles.d`, `logrotate`, Control Plane on `127.0.0.1:9090` + `/run/vinnetou/admin.sock`).
 - `vinnetou-macos-arm64` — Standalone macOS Apple Silicon (M1–M4) `arm64` Mach-O binary (ad-hoc signed, self-contained against `/usr/lib/libSystem.B.dylib`).
 - `vinnetou-macos-x86_64` — Standalone macOS Intel `x86_64` Mach-O binary (self-contained against `/usr/lib/libSystem.B.dylib`).
 - `vinnetou.toml` — Default declarative server configuration.
 - `vinnetou.schema.json` — JSON Schema generated from `vinnetou-config`.
 - `public/index.html` — Default static web root page.
 - `plugins/hello-lua.vpkg` — Sample packaged Lua plugin ready for installation.
+- `plugins/php-runtime.vpkg` — Official PHP Runtime & Security Helper plugin (`wp-config.php`/`xmlrpc.php`/`.php.bak` guard + runtime header; complements built-in Pure-Rust Embedded PHP engine).
 - `install.ps1` — Windows installer (copies binaries, updates `PATH`, validates config, optionally trusts local CA and registers startup task).
 - `start-server.bat` / `start-server.ps1` — Portable Windows background daemon launchers.
 - `stop-server.bat` — Gracefully stops the running background daemon (`vinnetou stop`).
@@ -23,15 +26,35 @@ Double-click **`vinnetou.exe`** directly (or `start-server.bat`) — even if pla
 
 To stop the background server, click **Shutdown** in the Control Plane GUI (`http://127.0.0.1:9090`), double-click `stop-server.bat`, or run `vinnetou.exe stop`. To stay attached to the terminal in foreground mode, run `vinnetou.exe run` or `vinnetou.exe start --foreground`.
 
-## Quick Portable Run (Linux x86_64)
-Copy `vinnetou-linux-x86_64` (and optionally `vinnetou.toml` and `public/`) to any Linux server:
+## Quick Install & Run (Linux x86_64 — V1.1.0)
+
+### Arch Linux (`pacman`)
+```bash
+sudo pacman -U vinnetou-1.1.0-1-x86_64.pkg.tar.zst
+sudo systemctl enable --now vinnetou.service
+```
+
+### General Linux (`install.sh`, `vinnetou install`, `uninstall`, or user-local run)
+```bash
+sudo sh install.sh
+# or with explicit binary/URL: sudo sh install.sh /path/to/vinnetou-linux-x86_64
+# or directly from the binary:
+sudo ./vinnetou-linux-x86_64 install
+# or complete Linux removal (Dashboard Server & Runtime -> Danger Zone, or CLI):
+sudo vinnetou uninstall
+# or initialize & run without root on port 8080 (~/.config/vinnetou & ~/.local/share/vinnetou/www):
+./vinnetou-linux-x86_64 init --user
+./vinnetou-linux-x86_64 run -c ~/.config/vinnetou/vinnetou.toml
+```
+*(System defaults use Server Root `/etc/vinnetou` and Document Root `/srv/www/vinnetou`, PHP scripts run out-of-the-box via the built-in Pure-Rust PHP engine, and external `.vpkg` modules can optionally lock uninstall behind a password via the `OnUninstall` hook stage.)*
+
+### Portable / Container Run (no system install)
 ```bash
 chmod +x vinnetou-linux-x86_64
-./vinnetou-linux-x86_64           # starts detached background daemon
-./vinnetou-linux-x86_64 stop      # stops background daemon
-./vinnetou-linux-x86_64 run       # foreground mode (Docker / systemd)
+./vinnetou-linux-x86_64 run -c vinnetou.toml      # foreground (Docker / systemd)
+./vinnetou-linux-x86_64 start -d -c vinnetou.toml # background daemon (--engine auto|tokio|io-uring)
+./vinnetou-linux-x86_64 stop -c vinnetou.toml     # stop background daemon
 ```
-(Running `./vinnetou-linux-x86_64` without arguments detaches immediately like `nginx` / `caddy start`, or use `./vinnetou-linux-x86_64 start --foreground -c vinnetou.toml` to keep it in the foreground.)
 
 ## Quick Portable Run (macOS — Apple Silicon & Intel)
 Copy `vinnetou-macos-arm64` (M1–M4 Macs) or `vinnetou-macos-x86_64` (Intel Macs) (and optionally `vinnetou.toml` and `public/`) to your Mac:
@@ -78,4 +101,5 @@ vinnetou.exe migrate-apache C:\path\to\httpd.conf --out vinnetou.toml
 - **Professional Hosting Built-Ins**: SPA/front-controller `try_files` (`["$uri", "$uri/", "/index.html"]` or `=404`), CIDR-verified `server.trusted_proxies` + `real_ip_header`, declarative per-vhost/route `[vhosts.cors]` preflight & headers, zero-downtime `[vhosts.maintenance]` (`503` + `Retry-After` + `allow_ips`), and automatic `X-Request-ID` request correlation.
 - **Per-VHost Ports & Hot-Reload**: Add `ports = [8081]` and/or `https_ports = [8444]` to any `[[vhosts]]` block for port-isolated virtual hosting. Multiple vhosts can share a port by `domains` (SNI/Host), and `vinnetou reload` adds/removes port listeners with zero downtime.
 - **Slowloris Protection (`[security.slowloris_protection]`)**: Enforces `header_read_timeout_secs` and `min_throughput_bps` across HTTP/1.1, TLS, and body streams, returning `408 Request Timeout` and closing stalled connections immediately (supports per-vhost overrides under `[vhosts.security.slowloris_protection]`).
-- **PHP-FPM / FastCGI (`*.php`)**: Route extension globs such as `path = "*.php"` to a `type = "fast_cgi"` handler backed by a `protocol = "fast_cgi"` upstream pool (active healthchecks verify TCP reachability without sending HTTP `/healthz` probes).
+- **PHP Out-of-the-Box (`[vhosts.php]`) & FastCGI (`*.php`)**: Set `[vhosts.php] enabled = true` for automatic `php-fpm` / managed `php-cgi` / `php` CLI execution (`index.php` + `.php` files), or configure explicit `type = "fast_cgi"` routes. Requests to `.php`/`.phtml` files on vhosts without PHP enabled are safely blocked with `403 Forbidden`.
+- **Compression, Metrics Isolation, HTTP/3 & Security Headers**: Pure-Rust Brotli / RFC 8878 Zstd / Gzip compression for both static assets and dynamic responses (`Accept-Encoding` `q=` weight negotiation), `/metrics` isolated to the Admin Control Plane listener by default (`observability.prometheus.listen = "admin"`), `Alt-Svc: h3` advertisement on TLS ports, `server.bind_unused_global_ports` control, and optional `Content-Security-Policy` / `Permissions-Policy`.

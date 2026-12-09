@@ -1,0 +1,18 @@
+post_install() {
+  if [ ! -f /srv/www/vinnetou/index.html ]; then
+    install -dm755 /srv/www/vinnetou
+    cat > /srv/www/vinnetou/index.html <<'HTML'
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Vinnetou Web Server</title></head><body><h1>Vinnetou Web Server on Arch Linux</h1><p>Status: Online</p></body></html>
+HTML
+    chmod 0644 /srv/www/vinnetou/index.html
+  fi
+  echo "==> Vinnetou initialized (server_root=/etc/vinnetou, document_root=/srv/www/vinnetou)"
+  echo "==> Enable and start Vinnetou Web Server:"
+  echo "    sudo systemctl enable --now vinnetou.service"
+}
+
+post_upgrade() {
+  echo "==> Reload or restart Vinnetou to apply updates:"
+  echo "    sudo systemctl reload-or-restart vinnetou.service"
+}

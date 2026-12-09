@@ -623,9 +623,10 @@
       </div>
       <div class="card">
         <div class="card-title"><span>Listeners &amp; Connection Engine</span></div>
+        <div id="unused-ports-banner" class="hidden" style="margin-bottom:.9rem;padding:.75rem .9rem;border-radius:6px;background:var(--warn-soft);border:1px solid rgba(245,158,11,.45);color:#fbbf24;font-size:.82rem;"></div>
         <div class="row">
-          <div><label>HTTP Listen Socket</label><input type="text" class="mono" id="srv-listen" onchange="cfgSet('server.listen',this.value)" /></div>
-          <div><label>HTTPS Listen Socket</label><input type="text" class="mono" id="srv-https" onchange="cfgSet('server.https_listen',this.value||null)" /></div>
+          <div><label>HTTP Listen Socket</label><input type="text" class="mono" id="srv-listen" onchange="cfgSet('server.listen',this.value);renderUnusedPortsBanner()" /></div>
+          <div><label>HTTPS Listen Socket</label><input type="text" class="mono" id="srv-https" onchange="cfgSet('server.https_listen',this.value||null);renderUnusedPortsBanner()" /></div>
           <div><label>Max Concurrent Connections</label><input type="number" id="srv-maxconn" onchange="cfgSet('server.max_connections',Number(this.value))" /></div>
           <div><label>Worker Threads (0 = Auto CPU)</label><input type="number" id="srv-workers" onchange="cfgSet('server.workers',Number(this.value))" /></div>
           <div><label>Async I/O Engine</label><select id="srv-io" onchange="cfgSet('server.io_engine',this.value)"><option value="auto">auto</option><option value="tokio">tokio</option><option value="io_uring">io_uring</option></select></div>
@@ -634,8 +635,18 @@
           <div><label>Real-IP Header</label><input type="text" class="mono" id="srv-realip" onchange="cfgSet('server.real_ip_header',this.value||'x-forwarded-for')" /></div>
           <div><label>Cache Max Entries</label><input type="number" id="cache-max" onchange="cfgSet('cache.max_entries',Number(this.value))" /></div>
           <div><label>Cache Stat TTL (ms)</label><input type="number" id="cache-ttl" onchange="cfgSet('cache.stat_ttl_ms',Number(this.value))" /></div>
+          <div><label>Prometheus /metrics Scope</label><select id="obs-prom-listen" onchange="cfgSet('observability.prometheus.listen',this.value)"><option value="admin">admin (Control Plane Only)</option><option value="public">public (VHost Ports Too)</option></select></div>
+          <div><label>Prometheus Allow CIDRs (if public)</label><input type="text" class="mono" placeholder="127.0.0.1/32, 10.0.0.0/8" id="obs-prom-allow" onchange="cfgSet('observability.prometheus.allow_ips',this.value.split(',').map(s=>s.trim()).filter(Boolean))" /></div>
         </div>
         <div class="toggle-grid" style="margin-top:1rem">
+          <div class="toggle-row">
+            <div class="toggle-info"><span class="toggle-title">Bind Unused Global Ports</span><span class="toggle-desc">Keep global listen / https_listen open even when all vhosts use custom ports</span></div>
+            <input type="checkbox" id="srv-bind-unused" onchange="cfgSet('server.bind_unused_global_ports',this.checked);renderUnusedPortsBanner()" />
+          </div>
+          <div class="toggle-row">
+            <div class="toggle-info"><span class="toggle-title">Require Token for /metrics</span><span class="toggle-desc">Require X-Vinnetou-Token or Bearer token to scrape metrics</span></div>
+            <input type="checkbox" id="obs-prom-auth" onchange="cfgSet('observability.prometheus.require_auth',this.checked)" />
+          </div>
           <div class="toggle-row">
             <div class="toggle-info"><span class="toggle-title">In-Memory Static &amp; Edge Micro-Cache</span><span class="toggle-desc">Zero-syscall static RAM cache &amp; short-TTL dynamic response cache</span></div>
             <input type="checkbox" id="cache-en" onchange="cfgSet('cache.enabled',this.checked)" />
@@ -653,6 +664,42 @@
             <input type="checkbox" id="obs-otel" onchange="cfgSet('observability.opentelemetry.enabled',this.checked)" />
           </div>
         </div>
+      </div>
+
+      <div class="card hidden" id="linux-uninstall-card" style="border-color:rgba(239,68,68,.45)">
+        <div class="card-title">
+          <span style="display:inline-flex;align-items:center;gap:.45rem;color:#f87171">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>
+            Danger Zone — Complete Linux Uninstall
+          </span>
+          <span class="pill" id="uninstall-lock-pill">MODULE HOOK READY (on_uninstall)</span>
+        </div>
+        <p style="margin:0 0 .75rem;color:var(--muted);font-size:.82rem">
+          Stops and disables <code class="mono">vinnetou.service</code>, uninstalls <code class="mono">pacman</code>/<code class="mono">dpkg</code> packages if present, removes Local Root CA entries, and permanently deletes all binaries, configs, web roots, state, logs, and sockets (<code class="mono">/usr/local/bin/vinnetou</code>, <code class="mono">/usr/bin/vinnetou</code>, <code class="mono">/etc/vinnetou</code>, <code class="mono">/srv/www/vinnetou</code>, <code class="mono">/var/lib/vinnetou</code>, <code class="mono">/var/log/vinnetou</code>, <code class="mono">/run/vinnetou</code>, <code class="mono">tmpfiles.d</code>, <code class="mono">logrotate</code>, and <code class="mono">~/.config/vinnetou</code> / <code class="mono">~/.local/share/vinnetou</code>).
+        </p>
+        <div id="uninstall-root-warn" class="hidden" style="margin-bottom:.75rem;padding:.6rem .8rem;border-radius:6px;background:var(--warn-soft);border:1px solid rgba(245,158,11,.4);color:#fbbf24;font-size:.8rem">
+          Server is not running as root. Non-root mode can only remove user-local directories; run <code class="mono">sudo vinnetou uninstall</code> to remove system FHS paths and systemd units.
+        </div>
+        <div class="actions" id="uninstall-trigger-row">
+          <button class="btn danger" id="btn-open-uninstall" onclick="toggleUninstallBox(true)">Uninstall Vinnetou Completely</button>
+        </div>
+        <div id="uninstall-confirm-box" class="hidden sub-card" style="margin-top:.85rem;border-color:rgba(239,68,68,.55)">
+          <div class="row">
+            <div id="uninstall-pw-wrap" class="hidden">
+              <label>Module Uninstall Password (<span class="mono" id="uninstall-mod-name">on_uninstall</span>)</label>
+              <input type="password" id="uninstall-password" placeholder="Enter module password to unlock uninstall" />
+            </div>
+            <div>
+              <label>Type <span class="mono">UNINSTALL</span> to permanently remove everything</label>
+              <input type="text" class="mono" id="uninstall-confirm-input" placeholder="UNINSTALL" />
+            </div>
+          </div>
+          <div class="actions" style="margin-top:.85rem">
+            <button class="btn danger" id="btn-confirm-uninstall" onclick="executeLinuxUninstall()">Confirm Permanent Uninstall</button>
+            <button class="btn ghost" onclick="toggleUninstallBox(false)">Cancel</button>
+          </div>
+        </div>
+        <div id="uninstall-done-banner" class="hidden" style="margin-top:.85rem;padding:.75rem .9rem;border-radius:6px;background:var(--ok-soft);border:1px solid rgba(16,185,129,.45);color:#34d399;font-size:.82rem"></div>
       </div>
     </section>
 
@@ -676,6 +723,12 @@
           <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">X-Content-Type-Options: nosniff</span><span class="toggle-desc">Prevent MIME type sniffing in browsers</span></div><input type="checkbox" id="sec-xcto" onchange="cfgSet('security.default_security_headers.x_content_type_options',this.checked)" /></div>
           <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Strict-Transport-Security (HSTS)</span><span class="toggle-desc">Inject HSTS header on HTTPS responses</span></div><input type="checkbox" id="sec-hsts" onchange="cfgSet('security.default_security_headers.strict_transport_security',this.checked)" /></div>
           <div class="toggle-row"><div class="toggle-info"><span class="toggle-title">Server Banner Masking</span><span class="toggle-desc">Suppress detailed version strings in Server header</span></div><input type="checkbox" id="sec-mask" onchange="cfgSet('security.default_security_headers.server_banner_masking',this.checked)" /></div>
+        </div>
+        <div class="row" style="margin-top:.85rem">
+          <div><label>X-Frame-Options</label><input type="text" class="mono" placeholder="SAMEORIGIN" id="sec-xfo" onchange="cfgSet('security.default_security_headers.x_frame_options',this.value.trim()||null)" /></div>
+          <div><label>Referrer-Policy</label><input type="text" class="mono" placeholder="strict-origin-when-cross-origin" id="sec-rp" onchange="cfgSet('security.default_security_headers.referrer_policy',this.value.trim()||null)" /></div>
+          <div><label>Content-Security-Policy</label><input type="text" class="mono" placeholder="default-src 'self'; frame-ancestors 'self'" id="sec-csp" onchange="cfgSet('security.default_security_headers.content_security_policy',this.value.trim()||null)" /></div>
+          <div><label>Permissions-Policy</label><input type="text" class="mono" placeholder="camera=(), microphone=(), geolocation=()" id="sec-pp" onchange="cfgSet('security.default_security_headers.permissions_policy',this.value.trim()||null)" /></div>
         </div>
       </div>
 
@@ -768,8 +821,16 @@
       <div class="page-head">
         <div>
           <h1>Virtual Hosts &amp; Upstream Pools</h1>
-          <p>Manage SNI domains, document roots, Radix routes, load-balancing strategies, and FastCGI pools.</p>
+          <p>Manage SNI domains, document roots, index files, out-of-the-box PHP, Radix routes, and FastCGI pools.</p>
         </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>System PHP Runtime Check</span>
+          <button class="btn ghost sm" onclick="refreshPhpStatus()">Re-check PHP Runtime</button>
+        </div>
+        <div id="php-runtime-box" style="font-size:.83rem;color:var(--muted)">Checking system PHP availability...</div>
       </div>
 
       <div class="card">
@@ -875,7 +936,16 @@
 <div id="toast"></div>
 
 <script>
-let state = { config: {}, schema: {}, savedToml: "", status: {} };
+let state = { config: {}, schema: {}, savedToml: "", status: {}, phpStatus: null, uninstallStatus: null };
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
 
 function headers() {
   const h = { "Content-Type": "application/json" };
@@ -923,12 +993,14 @@ function formatBytes(n) {
 
 async function loadAll() {
   try {
-    const [stR, cfgR, schR, tlsR, plgR] = await Promise.all([
+    const [stR, cfgR, schR, tlsR, plgR, phpR, uninstR] = await Promise.all([
       fetch("/api/v1/status", { headers: headers() }),
       fetch("/api/v1/config", { headers: headers() }),
       fetch("/api/v1/schema", { headers: headers() }),
       fetch("/api/v1/tls/status", { headers: headers() }),
-      fetch("/api/v1/plugins", { headers: headers() })
+      fetch("/api/v1/plugins", { headers: headers() }),
+      fetch("/api/v1/php/status", { headers: headers() }),
+      fetch("/api/v1/uninstall/status", { headers: headers() })
     ]);
     if (stR.status === 401) {
       document.getElementById("hdr-dot").classList.add("offline");
@@ -937,16 +1009,21 @@ async function loadAll() {
     }
     document.getElementById("hdr-dot").classList.remove("offline");
     state.status = await stR.json();
+    state.defaultWebRoot = state.status.default_web_root || (state.status.platform === "linux" ? "/srv/www/vinnetou" : "./public");
     const cfgPayload = await cfgR.json();
     state.config = cfgPayload.config;
     state.savedToml = cfgPayload.toml;
     state.schema = await schR.json();
     const tls = await tlsR.json();
     const plg = await plgR.json();
+    state.phpStatus = phpR.ok ? await phpR.json() : null;
+    state.uninstallStatus = uninstR.ok ? await uninstR.json() : null;
 
     renderTelemetry(state.status);
     bindQuickForms();
     renderTlsTable(tls);
+    renderPhpRuntimeBox();
+    renderUninstallCard();
     renderVhostsAndUpstreams();
     renderPlugins(plg);
     renderSchemaExplorer();
@@ -954,6 +1031,78 @@ async function loadAll() {
   } catch (e) {
     document.getElementById("hdr-dot").classList.add("offline");
     toast("Control Plane API error: " + e, true);
+  }
+}
+
+async function refreshPhpStatus() {
+  try {
+    const r = await fetch("/api/v1/php/status", { headers: headers() });
+    if (r.ok) {
+      state.phpStatus = await r.json();
+      renderPhpRuntimeBox();
+      toast("PHP runtime status refreshed");
+    }
+  } catch (e) {
+    toast("PHP runtime probe failed: " + e, true);
+  }
+}
+
+function renderPhpRuntimeBox() {
+  const el = document.getElementById("php-runtime-box");
+  if (!el) return;
+  const p = state.phpStatus;
+  if (!p) {
+    el.textContent = "PHP runtime status unavailable.";
+    return;
+  }
+  const badge = p.available
+    ? `<span class="pill ok">AVAILABLE (${esc(p.mode)})</span>`
+    : `<span class="pill err">NOT DETECTED</span>`;
+  const parts = [];
+  if (p.version) parts.push(`Version: <span class="mono">${esc(p.version)}</span>`);
+  parts.push(`FPM 127.0.0.1:9000: <b>${p.fpm_tcp_9000_listening ? "listening" : "inactive"}</b>`);
+  if (p.php_cgi_path) parts.push(`php-cgi: <span class="mono">${esc(p.php_cgi_path)}</span>`);
+  if (p.php_fpm_path) parts.push(`php-fpm: <span class="mono">${esc(p.php_fpm_path)}</span>`);
+  if (p.php_cli_path) parts.push(`php CLI: <span class="mono">${esc(p.php_cli_path)}</span>`);
+  const extraHint = p.mode === "embedded_php"
+    ? `<div style="margin-top:.45rem;color:#34d399">Built-in Pure-Rust PHP engine active out-of-the-box (0 external dependencies). Optional: install host <code>php-fpm</code>/<code>php-cgi</code> for full CMS frameworks, or add <code>plugins/php-runtime.vpkg</code>.</div>`
+    : (!p.available ? `<div style="margin-top:.45rem;color:#fbbf24">Install php-fpm, php-cgi, or php CLI on the host, or specify an external FastCGI socket on a VirtualHost. Requests to .php files on vhosts without PHP remain blocked (403 Forbidden).</div>` : "");
+  el.innerHTML = `<div style="display:flex;align-items:center;gap:.75rem;flex-wrap:wrap">${badge}<span>${parts.join(" | ")}</span></div>` + extraHint;
+}
+
+function renderUnusedPortsBanner() {
+  const banner = document.getElementById("unused-ports-banner");
+  if (!banner) return;
+  const c = state.config || {};
+  const vhs = c.vhosts || [];
+  if (!vhs.length) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const parsePort = s => {
+    if (!s || !s.includes(":")) return null;
+    const n = Number(s.slice(s.lastIndexOf(":") + 1));
+    return Number.isInteger(n) ? n : null;
+  };
+  const vhHasCustom = v => (v.ports && v.ports.length > 0) || (v.https_ports && v.https_ports.length > 0) || (v.listen_ips || []).some(ip => ip.includes(":"));
+  const gHttp = parsePort(c.server?.listen);
+  const gHttps = parsePort(c.server?.https_listen);
+  const globalHttpUsed = gHttp !== null && vhs.some(v => !vhHasCustom(v) || (v.ports || []).includes(gHttp));
+  const globalHttpsUsed = gHttps !== null && (c.tls?.mode !== "off") && vhs.some(v => {
+    const tm = v.tls?.mode || c.tls?.mode;
+    return tm !== "off" && (!vhHasCustom(v) || (v.https_ports || []).includes(gHttps));
+  });
+  const unmapped = [];
+  if (gHttp !== null && !globalHttpUsed) unmapped.push(`server.listen (${c.server.listen})`);
+  if (gHttps !== null && c.tls?.mode !== "off" && !globalHttpsUsed) unmapped.push(`server.https_listen (${c.server.https_listen})`);
+  if (unmapped.length > 0) {
+    const modeNote = c.server?.bind_unused_global_ports === false
+      ? "Port binding skipped because bind_unused_global_ports = false."
+      : "Port stays open with 404 responses unless you map a vhost or disable 'Bind Unused Global Ports'.";
+    banner.textContent = `Unmapped Global Port Notice: No VirtualHost is mapped to ${unmapped.join(" or ")}. ${modeNote}`;
+    banner.classList.remove("hidden");
+  } else {
+    banner.classList.add("hidden");
   }
 }
 
@@ -1016,7 +1165,7 @@ function renderTelemetry(st) {
   const events = t.recent_security_events || [];
   document.getElementById("sec-ev-count").textContent = `${events.length} events`;
   document.getElementById("sec-events").innerHTML = events.slice(-25).reverse().map(ev =>
-    `<tr><td class="mono">${ev.timestamp}</td><td class="mono">${ev.client_ip}</td><td>${ev.host}</td><td class="mono">${ev.path}</td><td class="mono">${ev.rule}</td><td>${ev.category}</td><td><span class="pill err">${ev.status}</span></td><td>${ev.action}</td></tr>`
+    `<tr><td class="mono">${esc(ev.timestamp)}</td><td class="mono">${esc(ev.client_ip)}</td><td>${esc(ev.host)}</td><td class="mono">${esc(ev.path)}</td><td class="mono">${esc(ev.rule)}</td><td>${esc(ev.category)}</td><td><span class="pill err">${esc(ev.status)}</span></td><td>${esc(ev.action)}</td></tr>`
   ).join("") || "<tr><td colspan='8' style='color:var(--muted)'>No security mitigations recorded.</td></tr>";
 }
 
@@ -1034,9 +1183,14 @@ function bindQuickForms() {
   document.getElementById("cache-en").checked = c.cache?.enabled !== false;
   document.getElementById("cache-max").value = c.cache?.max_entries ?? 2048;
   document.getElementById("cache-ttl").value = c.cache?.stat_ttl_ms ?? 500;
+  document.getElementById("srv-bind-unused").checked = c.server?.bind_unused_global_ports !== false;
+  document.getElementById("obs-prom-listen").value = c.observability?.prometheus?.listen || "admin";
+  document.getElementById("obs-prom-allow").value = (c.observability?.prometheus?.allow_ips || []).join(", ");
+  document.getElementById("obs-prom-auth").checked = !!c.observability?.prometheus?.require_auth;
   document.getElementById("srv-h3").checked = !!c.server?.http3_enabled;
   document.getElementById("obs-prom").checked = !!c.observability?.prometheus?.enabled;
   document.getElementById("obs-otel").checked = !!c.observability?.opentelemetry?.enabled;
+  renderUnusedPortsBanner();
 
   const s = c.security || {};
   document.getElementById("sec-slow").checked = !!s.slowloris_protection?.enabled;
@@ -1047,6 +1201,10 @@ function bindQuickForms() {
   document.getElementById("sec-xcto").checked = !!s.default_security_headers?.x_content_type_options;
   document.getElementById("sec-hsts").checked = !!s.default_security_headers?.strict_transport_security;
   document.getElementById("sec-mask").checked = !!s.default_security_headers?.server_banner_masking;
+  document.getElementById("sec-xfo").value = s.default_security_headers?.x_frame_options || "";
+  document.getElementById("sec-rp").value = s.default_security_headers?.referrer_policy || "";
+  document.getElementById("sec-csp").value = s.default_security_headers?.content_security_policy || "";
+  document.getElementById("sec-pp").value = s.default_security_headers?.permissions_policy || "";
   document.getElementById("rl-en").checked = !!s.rate_limiting?.enabled;
   document.getElementById("rl-rps").value = s.rate_limiting?.requests_per_second || 100;
   document.getElementById("rl-burst").value = s.rate_limiting?.burst || 200;
@@ -1075,48 +1233,83 @@ function bindQuickForms() {
 function renderTlsTable(items) {
   document.getElementById("tls-table").innerHTML = (items || []).map(x => `
     <tr>
-      <td><b>${x.vhost_id}</b></td>
-      <td><span class="pill accent">${x.mode}</span></td>
-      <td class="mono">${(x.domains || []).join(", ")}</td>
-      <td>${x.issuer}</td>
-      <td class="num">${x.days_remaining ?? "-"}</td>
-      <td><span class="pill ${x.trusted ? 'ok' : 'warn'}">${x.status_note}</span></td>
+      <td><b>${esc(x.vhost_id)}</b></td>
+      <td><span class="pill accent">${esc(x.mode)}</span></td>
+      <td class="mono">${esc((x.domains || []).join(", "))}</td>
+      <td>${esc(x.issuer)}</td>
+      <td class="num">${esc(x.days_remaining ?? "-")}</td>
+      <td><span class="pill ${x.trusted ? 'ok' : 'warn'}">${esc(x.status_note)}</span></td>
     </tr>
   `).join("") || "<tr><td colspan='6' style='color:var(--muted)'>No certificates registered.</td></tr>";
 }
 
+function ensureVhostPhp(idx) {
+  const vh = state.config.vhosts[idx];
+  if (!vh.php) vh.php = { enabled: false, fastcgi_addr: null, binary_path: null, workers: 4, index_script: "index.php" };
+  return vh.php;
+}
+
+function toggleVhostPhp(idx, enabled) {
+  const php = ensureVhostPhp(idx);
+  php.enabled = enabled;
+  const vh = state.config.vhosts[idx];
+  if (enabled) {
+    vh.index_files = Array.isArray(vh.index_files) ? vh.index_files : ["index.html"];
+    if (!vh.index_files.some(f => f.toLowerCase().endsWith(".php"))) {
+      vh.index_files.unshift(php.index_script || "index.php");
+    }
+  }
+  renderVhostsAndUpstreams();
+}
+
 function renderVhostsAndUpstreams() {
   const vhEl = document.getElementById("vhosts-list");
-  vhEl.innerHTML = (state.config.vhosts || []).map((vh, i) => `
+  vhEl.innerHTML = (state.config.vhosts || []).map((vh, i) => {
+    const php = vh.php || { enabled: false, fastcgi_addr: "", binary_path: "", workers: 4, index_script: "index.php" };
+    return `
     <div class="sub-card">
       <div class="sub-card-head">
-        <span>VHost: <span class="mono">${vh.id}</span></span>
+        <span>VHost: <span class="mono">${esc(vh.id)}</span></span>
         <button class="btn danger sm" onclick="removeVhost(${i})">Remove</button>
       </div>
       <div class="row">
-        <div><label>ID</label><input type="text" class="mono" value="${vh.id}" onchange="state.config.vhosts[${i}].id=this.value" /></div>
-        <div><label>Domains (comma-separated)</label><input type="text" class="mono" value="${(vh.domains||[]).join(', ')}" onchange="state.config.vhosts[${i}].domains=this.value.split(',').map(s=>s.trim()).filter(Boolean)" /></div>
-        <div><label>HTTP Ports (comma-separated)</label><input type="text" class="mono" placeholder="global" value="${(vh.ports||[]).join(', ')}" onchange="state.config.vhosts[${i}].ports=this.value.split(',').map(s=>Number(s.trim())).filter(n=>Number.isInteger(n)&&n>0&&n<=65535)" /></div>
-        <div><label>HTTPS Ports (comma-separated)</label><input type="text" class="mono" placeholder="global" value="${(vh.https_ports||[]).join(', ')}" onchange="state.config.vhosts[${i}].https_ports=this.value.split(',').map(s=>Number(s.trim())).filter(n=>Number.isInteger(n)&&n>0&&n<=65535)" /></div>
-        <div><label>Document Root</label><input type="text" class="mono" value="${vh.root_dir||''}" onchange="state.config.vhosts[${i}].root_dir=this.value||null" /></div>
-        <div><label>Try Files (comma-separated, e.g. $uri, $uri/, /index.html)</label><input type="text" class="mono" placeholder="$uri, $uri/, /index.html" value="${(vh.try_files||[]).join(', ')}" onchange="state.config.vhosts[${i}].try_files=this.value.split(',').map(s=>s.trim()).filter(Boolean)" /></div>
+        <div><label>ID</label><input type="text" class="mono" value="${esc(vh.id)}" onchange="state.config.vhosts[${i}].id=this.value" /></div>
+        <div><label>Domains (comma-separated)</label><input type="text" class="mono" value="${esc((vh.domains||[]).join(', '))}" onchange="state.config.vhosts[${i}].domains=this.value.split(',').map(s=>s.trim()).filter(Boolean)" /></div>
+        <div><label>HTTP Ports (comma-separated)</label><input type="text" class="mono" placeholder="global" value="${esc((vh.ports||[]).join(', '))}" onchange="state.config.vhosts[${i}].ports=this.value.split(',').map(s=>Number(s.trim())).filter(n=>Number.isInteger(n)&&n>0&&n<=65535);renderUnusedPortsBanner()" /></div>
+        <div><label>HTTPS Ports (comma-separated)</label><input type="text" class="mono" placeholder="global" value="${esc((vh.https_ports||[]).join(', '))}" onchange="state.config.vhosts[${i}].https_ports=this.value.split(',').map(s=>Number(s.trim())).filter(n=>Number.isInteger(n)&&n>0&&n<=65535);renderUnusedPortsBanner()" /></div>
+        <div><label>Document Root</label><input type="text" class="mono" value="${esc(vh.root_dir||'')}" onchange="state.config.vhosts[${i}].root_dir=this.value||null" /></div>
+        <div><label>Index Files (comma-separated)</label><input type="text" class="mono" placeholder="index.html, index.htm" value="${esc((vh.index_files||[]).join(', '))}" oninput="state.config.vhosts[${i}].index_files=this.value.split(',').map(s=>s.trim()).filter(Boolean)" onchange="state.config.vhosts[${i}].index_files=this.value.split(',').map(s=>s.trim()).filter(Boolean)" /></div>
+        <div><label>Try Files (comma-separated, e.g. $uri, $uri/, /index.html)</label><input type="text" class="mono" placeholder="$uri, $uri/, /index.html" value="${esc((vh.try_files||[]).join(', '))}" onchange="state.config.vhosts[${i}].try_files=this.value.split(',').map(s=>s.trim()).filter(Boolean)" /></div>
         <div><label>Routing Summary</label><input type="text" readonly value="${(vh.routes||[]).length} route(s), ${(vh.rewrites||[]).length} rewrite(s)" /></div>
       </div>
+      <div class="toggle-row" style="margin-top:.75rem">
+        <div class="toggle-info">
+          <span class="toggle-title">PHP Out-of-the-Box Execution ([vhosts.php])</span>
+          <span class="toggle-desc">Automatically execute .php files via php-fpm, managed php-cgi, or PHP CLI</span>
+        </div>
+        <input type="checkbox" ${php.enabled ? 'checked' : ''} onchange="toggleVhostPhp(${i}, this.checked)" />
+      </div>
+      <div class="row" style="margin-top:.55rem">
+        <div><label>PHP FastCGI Pool / Addr (blank = auto)</label><input type="text" class="mono" placeholder="auto (127.0.0.1:9000 or php-cgi)" value="${esc(php.fastcgi_addr||'')}" onchange="ensureVhostPhp(${i}).fastcgi_addr=this.value.trim()||null" /></div>
+        <div><label>PHP Index Script</label><input type="text" class="mono" value="${esc(php.index_script||'index.php')}" onchange="ensureVhostPhp(${i}).index_script=this.value.trim()||'index.php'" /></div>
+        <div><label>PHP CGI Workers</label><input type="number" min="1" max="64" value="${php.workers ?? 4}" onchange="ensureVhostPhp(${i}).workers=Number(this.value)||4" /></div>
+      </div>
     </div>
-  `).join("") || "<p style='color:var(--muted)'>No virtual hosts configured.</p>";
+  `; }).join("") || "<p style='color:var(--muted)'>No virtual hosts configured.</p>";
+  renderUnusedPortsBanner();
 
   const upEl = document.getElementById("upstreams-list");
   upEl.innerHTML = (state.config.upstreams || []).map((u, i) => `
     <div class="sub-card">
       <div class="sub-card-head">
-        <span>Pool: <span class="mono">${u.name}</span></span>
+        <span>Pool: <span class="mono">${esc(u.name)}</span></span>
         <button class="btn danger sm" onclick="removeUpstream(${i})">Remove</button>
       </div>
       <div class="row">
-        <div><label>Pool Name</label><input type="text" class="mono" value="${u.name}" onchange="state.config.upstreams[${i}].name=this.value" /></div>
-        <div><label>Protocol</label><input type="text" class="mono" value="${u.protocol}" onchange="state.config.upstreams[${i}].protocol=this.value" /></div>
-        <div><label>Load-Balance Strategy</label><input type="text" class="mono" value="${u.strategy}" onchange="state.config.upstreams[${i}].strategy=this.value" /></div>
-        <div><label>Backend Servers (comma-separated)</label><input type="text" class="mono" value="${(u.servers||[]).map(s=>s.address).join(', ')}" onchange="state.config.upstreams[${i}].servers=this.value.split(',').map(a=>({address:a.trim(),weight:1,enabled:true})).filter(x=>x.address)" /></div>
+        <div><label>Pool Name</label><input type="text" class="mono" value="${esc(u.name)}" onchange="state.config.upstreams[${i}].name=this.value" /></div>
+        <div><label>Protocol</label><input type="text" class="mono" value="${esc(u.protocol)}" onchange="state.config.upstreams[${i}].protocol=this.value" /></div>
+        <div><label>Load-Balance Strategy</label><input type="text" class="mono" value="${esc(u.strategy)}" onchange="state.config.upstreams[${i}].strategy=this.value" /></div>
+        <div><label>Backend Servers (comma-separated)</label><input type="text" class="mono" value="${esc((u.servers||[]).map(s=>s.address).join(', '))}" onchange="state.config.upstreams[${i}].servers=this.value.split(',').map(a=>({address:a.trim(),weight:1,enabled:true})).filter(x=>x.address)" /></div>
       </div>
     </div>
   `).join("") || "<p style='color:var(--muted)'>No upstream pools configured.</p>";
@@ -1130,11 +1323,12 @@ function addDefaultVhost() {
     listen_ips: [],
     ports: [],
     https_ports: [],
-    root_dir: "./public",
+    root_dir: state.defaultWebRoot || "/srv/www/vinnetou",
     index_files: ["index.html"],
     try_files: [],
     autoindex: { enabled: false, format: "html", show_hidden: false },
     compression: { enabled: true, brotli: true, zstd: true, gzip: true, deflate: true, precompressed_files: true, min_size_bytes: 512, level: 5 },
+    php: { enabled: false, fastcgi_addr: null, binary_path: null, workers: 4, index_script: "index.php" },
     allow_directory_overrides: true,
     routes: [], rewrites: [], headers: [], error_pages: {}
   });
@@ -1164,15 +1358,15 @@ function removeUpstream(idx) {
 function renderPlugins(items) {
   document.getElementById("plugins-table").innerHTML = (items || []).map(p => `
     <tr>
-      <td><b class="mono">${p.id}</b><br><span style="color:var(--muted);font-size:.76rem">${p.description}</span></td>
-      <td class="mono">${p.version}</td>
-      <td class="mono">${p.runtime}</td>
-      <td><span class="pill ${p.license_tier === 'commercial_pro' ? 'pro' : ''}">${p.license_tier}</span></td>
-      <td class="mono">${(p.hooks || []).join(", ")}</td>
+      <td><b class="mono">${esc(p.id)}</b><br><span style="color:var(--muted);font-size:.76rem">${esc(p.description)}</span></td>
+      <td class="mono">${esc(p.version)}</td>
+      <td class="mono">${esc(p.runtime)}</td>
+      <td><span class="pill ${p.license_tier === 'commercial_pro' ? 'pro' : ''}">${esc(p.license_tier)}</span></td>
+      <td class="mono">${esc((p.hooks || []).join(", "))}</td>
       <td><span class="pill ${p.enabled ? 'ok' : 'warn'}">${p.enabled ? 'ENABLED' : 'DISABLED'}</span></td>
       <td class="actions">
-        <button class="btn ghost sm" onclick="togglePlugin('${p.id}', ${!p.enabled})">${p.enabled ? 'Disable' : 'Enable'}</button>
-        <button class="btn danger sm" onclick="removePlugin('${p.id}')">Remove</button>
+        <button class="btn ghost sm" data-id="${esc(p.id)}" onclick="togglePlugin(this.dataset.id, ${!p.enabled})">${p.enabled ? 'Disable' : 'Enable'}</button>
+        <button class="btn danger sm" data-id="${esc(p.id)}" onclick="removePlugin(this.dataset.id)">Remove</button>
       </td>
     </tr>
   `).join("") || "<tr><td colspan='7' style='color:var(--muted)'>No plugins installed.</td></tr>";
@@ -1255,6 +1449,99 @@ async function shutdownServer() {
   }
 }
 
+function renderUninstallCard() {
+  const card = document.getElementById("linux-uninstall-card");
+  if (!card) return;
+  const u = state.uninstallStatus;
+  if (!u || !u.supported) {
+    card.classList.add("hidden");
+    return;
+  }
+  card.classList.remove("hidden");
+  const pill = document.getElementById("uninstall-lock-pill");
+  const pwWrap = document.getElementById("uninstall-pw-wrap");
+  const modName = document.getElementById("uninstall-mod-name");
+  const rootWarn = document.getElementById("uninstall-root-warn");
+  if (rootWarn) {
+    if (u.running_as_root) rootWarn.classList.add("hidden");
+    else rootWarn.classList.remove("hidden");
+  }
+  if (u.locked_by_module) {
+    pill.className = "pill pro";
+    pill.textContent = "LOCKED BY MODULE: " + (u.lock_module_id || "on_uninstall");
+    if (pwWrap) pwWrap.classList.remove("hidden");
+    if (modName) modName.textContent = u.lock_module_id || "on_uninstall";
+  } else {
+    pill.className = "pill";
+    pill.textContent = "MODULE HOOK READY (on_uninstall)";
+    if (pwWrap) pwWrap.classList.add("hidden");
+  }
+}
+
+function toggleUninstallBox(show) {
+  const box = document.getElementById("uninstall-confirm-box");
+  if (!box) return;
+  if (show) {
+    box.classList.remove("hidden");
+    const inp = document.getElementById("uninstall-confirm-input");
+    if (inp) inp.value = "";
+    const pw = document.getElementById("uninstall-password");
+    if (pw) pw.value = "";
+  } else {
+    box.classList.add("hidden");
+  }
+}
+
+async function executeLinuxUninstall() {
+  const confirmVal = (document.getElementById("uninstall-confirm-input")?.value || "").trim();
+  if (confirmVal !== "UNINSTALL") {
+    toast("Type UNINSTALL exactly to confirm complete removal", true);
+    return;
+  }
+  const u = state.uninstallStatus || {};
+  const passwordVal = document.getElementById("uninstall-password")?.value || "";
+  if (u.requires_password && !passwordVal) {
+    toast("Module uninstall password is required", true);
+    return;
+  }
+  const btn = document.getElementById("btn-confirm-uninstall");
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch("/api/v1/uninstall", {
+      method: "POST",
+      headers: headers(),
+      body: JSON.stringify({ confirm: confirmVal, password: passwordVal || null })
+    });
+    let data = {};
+    try { data = await r.json(); } catch {}
+    if (!r.ok) {
+      if (btn) btn.disabled = false;
+      toast(data.error || "Uninstall blocked", true);
+      return;
+    }
+    if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    const pill = document.getElementById("hdr-conn");
+    if (pill) {
+      pill.classList.remove("ok");
+      pill.classList.add("err");
+      pill.innerHTML = `<span class="dot offline" id="hdr-dot"></span><span>UNINSTALLED</span>`;
+    }
+    const openBtn = document.getElementById("btn-open-uninstall");
+    if (openBtn) openBtn.disabled = true;
+    const box = document.getElementById("uninstall-confirm-box");
+    if (box) box.classList.add("hidden");
+    const done = document.getElementById("uninstall-done-banner");
+    if (done) {
+      done.textContent = data.message || "Vinnetou has been completely uninstalled from this Linux system.";
+      done.classList.remove("hidden");
+    }
+    toast("Complete Linux uninstall initiated.");
+  } catch (e) {
+    if (btn) btn.disabled = false;
+    toast("Uninstall request failed: " + e, true);
+  }
+}
+
 async function runCheck() {
   const r = await fetch("/api/v1/config/check", { method: "POST", headers: headers(), body: JSON.stringify({ config: state.config }) });
   const data = await r.json();
@@ -1307,7 +1594,12 @@ function renderSchemaExplorer() {
   }
   if (state.schema["x-vinnetou-plugins"]) {
     const pDiv = document.createElement("div");
-    pDiv.innerHTML = "<h3>Installed Plugin Schemas (x-vinnetou-plugins)</h3><pre>" + JSON.stringify(state.schema["x-vinnetou-plugins"], null, 2) + "</pre>";
+    const h3 = document.createElement("h3");
+    h3.textContent = "Installed Plugin Schemas (x-vinnetou-plugins)";
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(state.schema["x-vinnetou-plugins"], null, 2);
+    pDiv.appendChild(h3);
+    pDiv.appendChild(pre);
     root.appendChild(pDiv);
   }
 }
@@ -1317,7 +1609,7 @@ function renderSchemaNode(label, node, path) {
   const wrap = document.createElement("div");
   if (resolved.properties) {
     wrap.className = "schema-group";
-    wrap.innerHTML = `<h3>${label}</h3>`;
+    wrap.innerHTML = `<h3>${esc(label)}</h3>`;
     for (const [k, v] of Object.entries(resolved.properties)) {
       wrap.appendChild(renderSchemaNode(k, v, path + "." + k));
     }
@@ -1328,13 +1620,13 @@ function renderSchemaNode(label, node, path) {
   row.style.marginBottom = ".4rem";
   if (resolved.type === "boolean") {
     row.className = "toggle-row";
-    row.innerHTML = `<span class="mono" style="font-size:.8rem">${path}</span>`;
+    row.innerHTML = `<span class="mono" style="font-size:.8rem">${esc(path)}</span>`;
     const cb = document.createElement("input");
     cb.type = "checkbox"; cb.checked = !!val;
     cb.onchange = () => cfgSet(path, cb.checked);
     row.appendChild(cb);
   } else {
-    row.innerHTML = `<label class="mono">${path}</label>`;
+    row.innerHTML = `<label class="mono">${esc(path)}</label>`;
     const inp = document.createElement("input");
     inp.className = "mono";
     inp.type = (resolved.type === "integer" || resolved.type === "number") ? "number" : "text";

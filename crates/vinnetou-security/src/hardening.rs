@@ -120,6 +120,13 @@ pub fn evaluate_path_traversal(cfg: &PathTraversalConfig, raw_path: &str) -> Har
     }
 
     let path_only = raw_path.split('?').next().unwrap_or(raw_path);
+    if path_only.contains("::$") {
+        return HardeningDecision::Block {
+            status: 403,
+            rule: "path_traversal.ntfs_ads".into(),
+            reason: "NTFS alternate data stream syntax blocked".into(),
+        };
+    }
     if has_traversal_segment(path_only) {
         return HardeningDecision::Block {
             status: 403,
@@ -131,6 +138,13 @@ pub fn evaluate_path_traversal(cfg: &PathTraversalConfig, raw_path: &str) -> Har
     if cfg.block_encoded_traversal && path_only.as_bytes().contains(&b'%') {
         let decoded_once = percent_decode_cow(path_only);
         let decoded_twice = percent_decode_cow(&decoded_once);
+        if decoded_once.contains("::$") || decoded_twice.contains("::$") {
+            return HardeningDecision::Block {
+                status: 403,
+                rule: "path_traversal.ntfs_ads".into(),
+                reason: "NTFS alternate data stream syntax blocked".into(),
+            };
+        }
         if has_traversal_segment(&decoded_once) || has_traversal_segment(&decoded_twice) {
             return HardeningDecision::Block {
                 status: 403,
@@ -226,21 +240,42 @@ impl CompiledDotfileRules {
     }
 }
 
-/// Evaluates pre-compiled dotfile rules with minimal allocations.
+/// Evaluates pre-compiled dotfile rules with zero allocations on normal paths.
+#[inline]
 pub fn evaluate_dotfile_compiled(rules: &CompiledDotfileRules, path: &str) -> HardeningDecision {
-    if !rules.enabled {
+    if !rules.enabled || path.is_empty() || path == "/" {
         return HardeningDecision::Allow;
     }
 
     let path_only = path.split('?').next().unwrap_or(path);
-    let decoded = percent_decode_cow(path_only);
-    let trimmed = decoded.trim_start_matches('/');
-
-    for pat in &rules.allow {
-        if pat.matches(trimmed) {
-            return HardeningDecision::Allow;
-        }
+    let trimmed_raw = path_only.trim_start_matches('/');
+    if trimmed_raw.is_empty() {
+        return HardeningDecision::Allow;
     }
+
+    // Fast path: if no percent-encoding, no wildcard/brace-free blocklist pattern matches dotless paths
+    let has_pct = trimmed_raw.as_bytes().contains(&b'%');
+    if !has_pct
+        && !trimmed_raw.as_bytes().contains(&b'.')
+        && rules
+            .blocked
+            .iter()
+            .all(|(p, _)| p.contains('.'))
+    {
+        return HardeningDecision::Allow;
+    }
+
+    let decoded: Cow<'_, str> = if has_pct {
+        let once = percent_decode_cow(trimmed_raw);
+        if once.as_bytes().contains(&b'%') {
+            Cow::Owned(percent_decode_cow(&once).into_owned())
+        } else {
+            once
+        }
+    } else {
+        Cow::Borrowed(trimmed_raw)
+    };
+    let trimmed = decoded.trim_start_matches('/');
 
     let lower: Cow<'_, str> = if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
         Cow::Owned(trimmed.to_ascii_lowercase())
@@ -248,7 +283,41 @@ pub fn evaluate_dotfile_compiled(rules: &CompiledDotfileRules, path: &str) -> Ha
         Cow::Borrowed(trimmed)
     };
 
+    // Specific blocked patterns always take precedence over broad allow patterns (e.g. `.well-known/.env`)
     for (pat_str, pat) in &rules.blocked {
+        if pat_str == ".*" || pat_str == ".*/*" {
+            continue;
+        }
+        if pat.matches(&lower) {
+            return HardeningDecision::Block {
+                status: 403,
+                rule: format!("dotfile_protection:{pat_str}"),
+                reason: format!("Access to protected file matching '{pat_str}' is forbidden"),
+            };
+        }
+        for seg in lower.split('/').filter(|s| !s.is_empty()) {
+            if pat.matches(seg) {
+                return HardeningDecision::Block {
+                    status: 403,
+                    rule: format!("dotfile_protection:{pat_str}"),
+                    reason: format!("Access to protected segment '{seg}' is forbidden"),
+                };
+            }
+        }
+    }
+
+    if !lower.split('/').skip(1).any(|seg| seg.starts_with('.')) {
+        for pat in &rules.allow {
+            if pat.matches(trimmed) || pat.matches(&lower) {
+                return HardeningDecision::Allow;
+            }
+        }
+    }
+
+    for (pat_str, pat) in &rules.blocked {
+        if pat_str != ".*" && pat_str != ".*/*" {
+            continue;
+        }
         if pat.matches(&lower) {
             return HardeningDecision::Block {
                 status: 403,
@@ -315,9 +384,19 @@ pub fn apply_security_headers(
     }
 
     if let Some(ref csp) = cfg.content_security_policy {
-        headers
-            .entry("content-security-policy".to_string())
-            .or_insert_with(|| csp.clone());
+        if !csp.trim().is_empty() {
+            headers
+                .entry("content-security-policy".to_string())
+                .or_insert_with(|| csp.clone());
+        }
+    }
+
+    if let Some(ref pp) = cfg.permissions_policy {
+        if !pp.trim().is_empty() {
+            headers
+                .entry("permissions-policy".to_string())
+                .or_insert_with(|| pp.clone());
+        }
     }
 
     if cfg.server_banner_masking {

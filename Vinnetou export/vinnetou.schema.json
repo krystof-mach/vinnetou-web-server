@@ -821,8 +821,12 @@
             }
           ],
           "default": {
+            "allow_ips": [],
+            "auth_token": null,
             "enabled": true,
-            "path": "/metrics"
+            "listen": "admin",
+            "path": "/metrics",
+            "require_auth": false
           }
         }
       },
@@ -870,6 +874,40 @@
       },
       "type": "object"
     },
+    "PhpConfig": {
+      "description": "Out-of-the-box PHP runtime configuration for a Virtual Host (`[vhosts.php]`).",
+      "properties": {
+        "binary_path": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "fastcgi_addr": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "index_script": {
+          "default": "index.php",
+          "type": "string"
+        },
+        "workers": {
+          "default": 4,
+          "format": "uint16",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "PluginEntryConfig": {
       "description": "Installed or inline plugin entry in `vinnetou.toml`.",
       "properties": {
@@ -913,16 +951,50 @@
     "PrometheusConfig": {
       "description": "Prometheus `/metrics` endpoint settings.",
       "properties": {
+        "allow_ips": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "auth_token": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "enabled": {
           "default": true,
           "type": "boolean"
         },
+        "listen": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PrometheusListenScope"
+            }
+          ],
+          "default": "admin"
+        },
         "path": {
           "default": "/metrics",
           "type": "string"
+        },
+        "require_auth": {
+          "default": false,
+          "type": "boolean"
         }
       },
       "type": "object"
+    },
+    "PrometheusListenScope": {
+      "description": "Listener scope for the Prometheus `/metrics` endpoint.",
+      "enum": [
+        "admin",
+        "public"
+      ],
+      "type": "string"
     },
     "RateLimitConfig": {
       "description": "Adaptive GCRA rate limiting and concurrent connection throttling.",
@@ -939,7 +1011,7 @@
         },
         "exempt_cidrs": {
           "default": [
-            "127.0.0.1/32",
+            "127.0.0.0/8",
             "::1/128"
           ],
           "items": {
@@ -1241,6 +1313,13 @@
           "default": true,
           "type": "boolean"
         },
+        "permissions_policy": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "referrer_policy": {
           "default": "strict-origin-when-cross-origin",
           "type": [
@@ -1393,6 +1472,7 @@
             "content_security_policy": null,
             "custom_server_banner": null,
             "enabled": true,
+            "permissions_policy": null,
             "referrer_policy": "strict-origin-when-cross-origin",
             "server_banner_masking": true,
             "strict_transport_security": true,
@@ -1443,7 +1523,7 @@
             "burst": 200,
             "enabled": true,
             "exempt_cidrs": [
-              "127.0.0.1/32",
+              "127.0.0.0/8",
               "::1/128"
             ],
             "max_concurrent_per_ip": 128,
@@ -1498,6 +1578,10 @@
     "ServerSection": {
       "description": "Global server listener, worker runtime, trusted proxies, and `include` configuration.",
       "properties": {
+        "bind_unused_global_ports": {
+          "default": true,
+          "type": "boolean"
+        },
         "graceful_shutdown_secs": {
           "default": 15,
           "format": "uint64",
@@ -1545,6 +1629,12 @@
           "format": "uint",
           "minimum": 0.0,
           "type": "integer"
+        },
+        "pid_file": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "real_ip_header": {
           "default": "x-forwarded-for",
@@ -1948,6 +2038,20 @@
           ],
           "default": null
         },
+        "php": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PhpConfig"
+            }
+          ],
+          "default": {
+            "binary_path": null,
+            "enabled": false,
+            "fastcgi_addr": null,
+            "index_script": "index.php",
+            "workers": 4
+          }
+        },
         "ports": {
           "default": [],
           "items": {
@@ -2142,8 +2246,12 @@
           "service_name": "vinnetou"
         },
         "prometheus": {
+          "allow_ips": [],
+          "auth_token": null,
           "enabled": true,
-          "path": "/metrics"
+          "listen": "admin",
+          "path": "/metrics",
+          "require_auth": false
         }
       }
     },
@@ -2174,6 +2282,7 @@
           "content_security_policy": null,
           "custom_server_banner": null,
           "enabled": true,
+          "permissions_policy": null,
           "referrer_policy": "strict-origin-when-cross-origin",
           "server_banner_masking": true,
           "strict_transport_security": true,
@@ -2203,7 +2312,7 @@
           "burst": 200,
           "enabled": true,
           "exempt_cidrs": [
-            "127.0.0.1/32",
+            "127.0.0.0/8",
             "::1/128"
           ],
           "max_concurrent_per_ip": 128,
@@ -2239,6 +2348,7 @@
         }
       ],
       "default": {
+        "bind_unused_global_ports": true,
         "graceful_shutdown_secs": 15,
         "http3_enabled": true,
         "https_listen": "0.0.0.0:8443",
@@ -2337,6 +2447,13 @@
           ],
           "listen_ips": [],
           "maintenance": null,
+          "php": {
+            "binary_path": null,
+            "enabled": false,
+            "fastcgi_addr": null,
+            "index_script": "index.php",
+            "workers": 4
+          },
           "ports": [],
           "rewrites": [],
           "root_dir": "./public",

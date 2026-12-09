@@ -2,16 +2,48 @@
 //! Radix-tree (`matchit`) VHost router, compiled regex URL rewriter, and header manipulator.
 
 use glob::Pattern;
+use http::{HeaderName, HeaderValue};
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 use vinnetou_config::{
     HeaderOp, HeaderRuleConfig, HeaderTarget, RewriteRuleConfig, RouteConfig, RouteHandlerConfig,
-    TlsMode, VinnetouConfig, VirtualHostConfig,
+    SlowlorisConfig, TlsMode, VinnetouConfig, VirtualHostConfig,
 };
 use vinnetou_core::{Result, VinnetouError};
 use vinnetou_security::{CompiledSecurityPolicy, IpCidr};
+
+/// Pre-built `http::HeaderName`/`HeaderValue` security headers for zero-alloc Hyper responses.
+#[derive(Clone)]
+pub struct PrebuiltHttpSecHeaders {
+    pub http: Vec<(HeaderName, HeaderValue)>,
+    pub https: Vec<(HeaderName, HeaderValue)>,
+    pub server_banner: Option<HeaderValue>,
+}
+
+impl PrebuiltHttpSecHeaders {
+    pub fn from_policy(policy: &CompiledSecurityPolicy) -> Self {
+        let to_pairs = |src: &[(&'static str, String)]| -> Vec<(HeaderName, HeaderValue)> {
+            src.iter()
+                .filter_map(|(k, v)| {
+                    HeaderValue::from_str(v)
+                        .ok()
+                        .map(|hv| (HeaderName::from_static(k), hv))
+                })
+                .collect()
+        };
+        let server_banner = policy
+            .server_banner
+            .as_deref()
+            .and_then(|b| HeaderValue::from_str(b).ok());
+        Self {
+            http: to_pairs(&policy.prebuilt_sec_headers_http),
+            https: to_pairs(&policy.prebuilt_sec_headers_https),
+            server_banner,
+        }
+    }
+}
 
 /// Compiled rewrite rule paired with its pre-compiled regex.
 #[derive(Clone)]
@@ -42,6 +74,11 @@ pub struct CompiledVhost {
     pub listen_ips: Vec<IpAddr>,
     pub security: CompiledSecurityPolicy,
     pub route_securities: Vec<Option<CompiledSecurityPolicy>>,
+    pub prebuilt_sec: PrebuiltHttpSecHeaders,
+    pub route_prebuilt_sec: Vec<Option<PrebuiltHttpSecHeaders>>,
+    pub wildcard_dot_suffixes: Vec<String>,
+    pub is_catchall_domain: bool,
+    pub prebuilt_cache_control: Option<HeaderValue>,
     pub maintenance_allow: Vec<IpCidr>,
 }
 
@@ -50,37 +87,47 @@ pub struct RouterTable {
     global_http_port: u16,
     global_https_port: Option<u16>,
     pub global_security: CompiledSecurityPolicy,
+    pub global_prebuilt_sec: PrebuiltHttpSecHeaders,
     pub trusted_proxies: Vec<IpCidr>,
+    pub prometheus_allow_ips: Vec<IpCidr>,
     vhosts: Vec<CompiledVhost>,
 }
 
 /// Matched route resolution result.
 pub struct RouteMatch<'a> {
+    pub vhost_index: usize,
     pub vhost: &'a CompiledVhost,
     pub route: Option<&'a RouteConfig>,
     pub route_index: Option<usize>,
     pub params: BTreeMap<String, String>,
 }
 
-/// Splits a `Host` header (IPv4, hostname, or bracketed IPv6) into `(lowercase_host, Option<port>)`.
-pub fn split_host_port(host_header: &str) -> (String, Option<u16>) {
+/// Zero-allocation borrowed split of a `Host` header into `(host, Option<port>)`.
+#[inline]
+pub fn split_host_port_borrowed(host_header: &str) -> (&str, Option<u16>) {
     let trimmed = host_header.trim();
     if trimmed.starts_with('[') {
         if let Some(end_bracket) = trimmed.find(']') {
             let host_part = &trimmed[..=end_bracket];
             let rest = &trimmed[end_bracket + 1..];
             let port = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
-            return (host_part.to_ascii_lowercase(), port);
+            return (host_part, port);
         }
     }
     if let Some((h, p)) = trimmed.rsplit_once(':') {
         if !h.contains(':') {
             if let Ok(port) = p.parse::<u16>() {
-                return (h.to_ascii_lowercase(), Some(port));
+                return (h, Some(port));
             }
         }
     }
-    (trimmed.to_ascii_lowercase(), None)
+    (trimmed, None)
+}
+
+/// Splits a `Host` header (IPv4, hostname, or bracketed IPv6) into `(lowercase_host, Option<port>)`.
+pub fn split_host_port(host_header: &str) -> (String, Option<u16>) {
+    let (h, p) = split_host_port_borrowed(host_header);
+    (h.to_ascii_lowercase(), p)
 }
 
 impl RouterTable {
@@ -102,9 +149,17 @@ impl RouterTable {
 
         let mut vhosts = Vec::with_capacity(cfg.vhosts.len());
         let global_security = CompiledSecurityPolicy::compile(cfg.security.clone());
+        let global_prebuilt_sec = PrebuiltHttpSecHeaders::from_policy(&global_security);
         let trusted_proxies: Vec<IpCidr> = cfg
             .server
             .trusted_proxies
+            .iter()
+            .filter_map(|s| IpCidr::parse(s).ok())
+            .collect();
+        let prometheus_allow_ips: Vec<IpCidr> = cfg
+            .observability
+            .prometheus
+            .allow_ips
             .iter()
             .filter_map(|s| IpCidr::parse(s).ok())
             .collect();
@@ -179,6 +234,26 @@ impl RouterTable {
 
             let rewrites = compile_rewrites(&vh.rewrites)?;
             let listen_ips = vh.effective_bind_ips();
+            let prebuilt_sec = PrebuiltHttpSecHeaders::from_policy(&vh_security);
+            let route_prebuilt_sec: Vec<Option<PrebuiltHttpSecHeaders>> = route_securities
+                .iter()
+                .map(|opt| opt.as_ref().map(PrebuiltHttpSecHeaders::from_policy))
+                .collect();
+            let wildcard_dot_suffixes: Vec<String> = vh
+                .domains
+                .iter()
+                .filter_map(|d| d.strip_prefix("*.").map(|s| format!(".{}", s.to_ascii_lowercase())))
+                .collect();
+            let is_catchall_domain =
+                vh.domains.is_empty() || vh.domains.iter().any(|d| d == "*");
+            let prebuilt_cache_control = vh.static_max_age_secs.and_then(|max_age| {
+                let s = if vh.immutable_assets {
+                    format!("public, max-age={max_age}, immutable")
+                } else {
+                    format!("public, max-age={max_age}")
+                };
+                HeaderValue::from_str(&s).ok()
+            });
             vhosts.push(CompiledVhost {
                 config: vh.clone(),
                 radix,
@@ -190,6 +265,11 @@ impl RouterTable {
                 listen_ips,
                 security: vh_security,
                 route_securities,
+                prebuilt_sec,
+                route_prebuilt_sec,
+                wildcard_dot_suffixes,
+                is_catchall_domain,
+                prebuilt_cache_control,
                 maintenance_allow,
             });
         }
@@ -198,9 +278,63 @@ impl RouterTable {
             global_http_port,
             global_https_port,
             global_security,
+            global_prebuilt_sec,
             trusted_proxies,
+            prometheus_allow_ips,
             vhosts,
         })
+    }
+
+    #[inline]
+    pub fn global_http_port(&self) -> u16 {
+        self.global_http_port
+    }
+
+    #[inline]
+    pub fn global_https_port(&self) -> Option<u16> {
+        self.global_https_port
+    }
+
+    /// Computes initial Slowloris config & whether any vhost on `(listener_port, is_tls)` overrides it to enabled,
+    /// without parsing socket addresses or allocating `Vec`s per TCP accept.
+    pub fn port_slowloris_profile(&self, listener_port: u16, is_tls: bool) -> (SlowlorisConfig, bool) {
+        let mut count = 0usize;
+        let mut single_override: Option<&SlowlorisConfig> = None;
+        let mut any_enabled_override = false;
+
+        for vh in &self.vhosts {
+            let uses_port = if is_tls {
+                vh.https_ports.contains(&listener_port)
+            } else {
+                vh.http_ports.contains(&listener_port)
+            };
+            if !uses_port {
+                continue;
+            }
+            count += 1;
+            let ov = vh
+                .config
+                .security
+                .as_ref()
+                .and_then(|s| s.slowloris_protection.as_ref());
+            if let Some(sl) = ov {
+                if count == 1 {
+                    single_override = Some(sl);
+                }
+                if sl.enabled {
+                    any_enabled_override = true;
+                }
+            }
+        }
+
+        let initial = if count == 1 {
+            single_override
+                .cloned()
+                .unwrap_or_else(|| self.global_security.config.slowloris_protection.clone())
+        } else {
+            self.global_security.config.slowloris_protection.clone()
+        };
+        (initial, any_enabled_override)
     }
 
     /// Resolves Virtual Host and route for a `(host_header, path, method)` tuple without port filter.
@@ -217,7 +351,7 @@ impl RouterTable {
         local_port: Option<u16>,
         is_tls: Option<bool>,
     ) -> Option<RouteMatch<'a>> {
-        let vh = self.resolve_vhost_on_port(host, local_port, is_tls)?;
+        let (vhost_index, vh) = self.resolve_vhost_on_port_idx(host, local_port, is_tls)?;
 
         // Check radix router first (holding aside generic catch-all `/{*rest}` so extension globs like `*.php` win)
         let radix_match = vh.radix.at(path).ok().and_then(|matched| {
@@ -242,6 +376,7 @@ impl RouterTable {
         if let Some((route_idx, route, params)) = radix_match.as_ref() {
             if !is_catchall_radix {
                 return Some(RouteMatch {
+                    vhost_index,
                     vhost: vh,
                     route: Some(route),
                     route_index: Some(*route_idx),
@@ -252,6 +387,7 @@ impl RouterTable {
 
         if let Some((route_idx, route)) = self.match_glob_route(vh, path, method) {
             return Some(RouteMatch {
+                vhost_index,
                 vhost: vh,
                 route: Some(route),
                 route_index: Some(route_idx),
@@ -261,6 +397,7 @@ impl RouterTable {
 
         if let Some((route_idx, route, params)) = radix_match {
             return Some(RouteMatch {
+                vhost_index,
                 vhost: vh,
                 route: Some(route),
                 route_index: Some(route_idx),
@@ -269,6 +406,7 @@ impl RouterTable {
         }
 
         Some(RouteMatch {
+            vhost_index,
             vhost: vh,
             route: None,
             route_index: None,
@@ -372,7 +510,7 @@ impl RouterTable {
         self.resolve_vhost_on_port(host_header, None, None)
     }
 
-    /// Resolves Virtual Host scoped strictly to `(local_port, is_tls)`.
+    /// Resolves Virtual Host scoped strictly to `(local_port, is_tls)` with zero heap allocations.
     /// A request on a port never falls back to a vhost configured only for a different port.
     pub fn resolve_vhost_on_port(
         &self,
@@ -380,7 +518,17 @@ impl RouterTable {
         local_port: Option<u16>,
         is_tls: Option<bool>,
     ) -> Option<&CompiledVhost> {
-        let (host_only, host_port) = split_host_port(host_header);
+        self.resolve_vhost_on_port_idx(host_header, local_port, is_tls)
+            .map(|(_, vh)| vh)
+    }
+
+    fn resolve_vhost_on_port_idx(
+        &self,
+        host_header: &str,
+        local_port: Option<u16>,
+        is_tls: Option<bool>,
+    ) -> Option<(usize, &CompiledVhost)> {
+        let (host_only, host_port) = split_host_port_borrowed(host_header);
         if let (Some(lp), Some(hp)) = (local_port, host_port) {
             if lp != hp {
                 return None;
@@ -388,48 +536,56 @@ impl RouterTable {
         }
 
         let effective_port = local_port.or(host_port);
-        let eligible: Vec<&CompiledVhost> = self
-            .vhosts
-            .iter()
-            .filter(|vh| self.vhost_accepts_port(vh, effective_port, is_tls))
-            .collect();
+        let host_bytes = host_only.as_bytes();
+        let mut first_eligible: Option<(usize, &CompiledVhost)> = None;
 
-        if eligible.is_empty() {
-            return None;
-        }
-
-        // 1. Exact domain match
-        if let Some(vh) = eligible.iter().find(|vh| {
-            vh.config
+        // 1. Exact domain match (single scan also captures first_eligible)
+        for (idx, vh) in self.vhosts.iter().enumerate() {
+            if !self.vhost_accepts_port(vh, effective_port, is_tls) {
+                continue;
+            }
+            if first_eligible.is_none() {
+                first_eligible = Some((idx, vh));
+            }
+            if vh
+                .config
                 .domains
                 .iter()
-                .any(|d| d.eq_ignore_ascii_case(&host_only))
-        }) {
-            return Some(*vh);
+                .any(|d| d.eq_ignore_ascii_case(host_only))
+            {
+                return Some((idx, vh));
+            }
         }
 
+        first_eligible?;
+
         // 2. Wildcard domain match (`*.example.com`)
-        for vh in &eligible {
-            for d in &vh.config.domains {
-                let lower = d.to_ascii_lowercase();
-                if let Some(suffix) = lower.strip_prefix("*.") {
-                    if host_only.ends_with(&format!(".{suffix}")) {
-                        return Some(*vh);
-                    }
+        for (idx, vh) in self.vhosts.iter().enumerate() {
+            if !self.vhost_accepts_port(vh, effective_port, is_tls) {
+                continue;
+            }
+            for sfx in &vh.wildcard_dot_suffixes {
+                let sfx_bytes = sfx.as_bytes();
+                if host_bytes.len() > sfx_bytes.len()
+                    && host_bytes[host_bytes.len() - sfx_bytes.len()..]
+                        .eq_ignore_ascii_case(sfx_bytes)
+                    && !host_bytes[..host_bytes.len() - sfx_bytes.len()].contains(&b'.')
+                {
+                    return Some((idx, vh));
                 }
             }
         }
 
         // 3. Explicit catch-all (`*` or empty domains list)
-        if let Some(vh) = eligible.iter().find(|vh| {
-            vh.config.domains.is_empty() || vh.config.domains.iter().any(|d| d == "*")
-        }) {
-            return Some(*vh);
+        for (idx, vh) in self.vhosts.iter().enumerate() {
+            if self.vhost_accepts_port(vh, effective_port, is_tls) && vh.is_catchall_domain {
+                return Some((idx, vh));
+            }
         }
 
         // 4. Only preserve implicit fallback when no explicit port is bound (legacy/unit path)
         if local_port.is_none() && host_port.is_none() {
-            return eligible.first().copied();
+            return first_eligible;
         }
 
         None

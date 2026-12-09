@@ -58,6 +58,42 @@ fn merge_tables(target: &mut Table, source: &Table) {
     }
 }
 
+/// Atomically writes raw configuration bytes to `path` via a temporary sibling file and rename,
+/// without deleting the destination file before rename succeeds.
+pub fn write_raw_atomically(path: impl AsRef<Path>, content: &[u8]) -> Result<()> {
+    let path_ref = path.as_ref();
+    if let Some(parent) = path_ref.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let tmp_path = path_ref.with_extension("toml.tmp");
+    std::fs::write(&tmp_path, content)?;
+    if let Err(rename_err) = std::fs::rename(&tmp_path, path_ref) {
+        let bak_path = path_ref.with_extension("toml.bak");
+        if path_ref.exists() {
+            let _ = std::fs::remove_file(&bak_path);
+            if std::fs::rename(path_ref, &bak_path).is_ok() {
+                match std::fs::rename(&tmp_path, path_ref) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&bak_path);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let _ = std::fs::rename(&bak_path, path_ref);
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(rename_err.into());
+    }
+    Ok(())
+}
+
 /// Atomically writes an updated configuration back to disk using a temporary sibling file
 /// and rename, preserving comments if the target file already exists.
 pub fn save_config_atomically(path: impl AsRef<Path>, new_config: &VinnetouConfig) -> Result<String> {
@@ -69,19 +105,6 @@ pub fn save_config_atomically(path: impl AsRef<Path>, new_config: &VinnetouConfi
     };
 
     let updated = update_toml_preserving_comments(&existing, new_config)?;
-
-    if let Some(parent) = path_ref.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-
-    let tmp_path = path_ref.with_extension("toml.tmp");
-    std::fs::write(&tmp_path, updated.as_bytes())?;
-    if path_ref.exists() {
-        let _ = std::fs::remove_file(path_ref);
-    }
-    std::fs::rename(&tmp_path, path_ref)?;
-
+    write_raw_atomically(path_ref, updated.as_bytes())?;
     Ok(updated)
 }

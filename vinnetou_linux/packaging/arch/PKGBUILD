@@ -1,0 +1,74 @@
+# Maintainer: Kryštof Mach <krystofmach60@gmail.com>
+pkgname=vinnetou
+pkgver=1.1.0
+pkgrel=1
+pkgdesc="High-performance Web Server and Reverse Proxy in Rust (SO_REUSEPORT, io_uring, mimalloc, ACME, WAF)"
+arch=('x86_64')
+url="https://github.com/krystof-mach/vinnetou-web-server"
+license=('Apache-2.0')
+depends=('glibc' 'libgcc')
+makedepends=('rust' 'cargo')
+provides=('vinnetou-linux')
+conflicts=('vinnetou-linux')
+replaces=('vinnetou-linux')
+options=('!debug' '!lto')
+backup=(
+  'etc/vinnetou/vinnetou.toml'
+  'etc/logrotate.d/vinnetou'
+)
+install=vinnetou.install
+source=('vinnetou.tmpfiles')
+sha256sums=('SKIP')
+
+_vinnetou_repo_root() {
+  if [[ -n "${VINNETOU_REPO_ROOT:-}" && -f "${VINNETOU_REPO_ROOT}/Cargo.toml" ]]; then
+    printf '%s\n' "${VINNETOU_REPO_ROOT}"
+  elif [[ -f "${srcdir}/../../../../Cargo.toml" ]]; then
+    (cd "${srcdir}/../../../.." && pwd)
+  else
+    echo "Error: Cannot locate Vinnetou Cargo workspace root (set VINNETOU_REPO_ROOT)." >&2
+    return 1
+  fi
+}
+
+build() {
+  local repo_root
+  repo_root="$(_vinnetou_repo_root)"
+  cd "${repo_root}"
+  export CARGO_TARGET_DIR="${srcdir}/target"
+  if [[ "${CARCH}" == "x86_64" ]]; then
+    export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=x86-64-v2"
+  fi
+  cargo build --release -p vinnetou-linux --locked
+}
+
+check() {
+  local repo_root
+  repo_root="$(_vinnetou_repo_root)"
+  cd "${repo_root}"
+  export CARGO_TARGET_DIR="${srcdir}/target"
+  cargo test --release -p vinnetou-linux --locked
+}
+
+package() {
+  local repo_root
+  repo_root="$(_vinnetou_repo_root)"
+
+  install -Dm755 "${srcdir}/target/release/vinnetou-linux" "${pkgdir}/usr/bin/vinnetou"
+  install -Dm644 "${repo_root}/vinnetou_linux/systemd/vinnetou.service" \
+    "${pkgdir}/usr/lib/systemd/system/vinnetou.service"
+  install -Dm644 "${srcdir}/vinnetou.tmpfiles" "${pkgdir}/usr/lib/tmpfiles.d/vinnetou.conf"
+
+  install -Dm644 "${repo_root}/vinnetou_linux/etc/vinnetou.toml" "${pkgdir}/etc/vinnetou/vinnetou.toml"
+  install -Dm644 "${repo_root}/vinnetou_linux/etc/conf.d/00-high-perf-benchmark.toml.example" \
+    "${pkgdir}/etc/vinnetou/conf.d/00-high-perf-benchmark.toml.example"
+  install -Dm644 "${repo_root}/vinnetou_linux/etc/logrotate.d/vinnetou" \
+    "${pkgdir}/etc/logrotate.d/vinnetou"
+
+  install -dm755 \
+    "${pkgdir}/etc/vinnetou/conf.d" \
+    "${pkgdir}/etc/vinnetou/sites-enabled" \
+    "${pkgdir}/srv/www/vinnetou" \
+    "${pkgdir}/var/lib/vinnetou" \
+    "${pkgdir}/var/log/vinnetou"
+}

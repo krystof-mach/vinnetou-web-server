@@ -18,6 +18,7 @@ pub const FCGI_STDIN: u8 = 5;
 pub const FCGI_STDOUT: u8 = 6;
 pub const FCGI_STDERR: u8 = 7;
 pub const FCGI_RESPONDER: u16 = 1;
+pub const FCGI_KEEP_CONN: u8 = 1;
 
 /// Encodes a single FastCGI 1.0 protocol record with 8-byte alignment padding.
 pub fn encode_fastcgi_record(record_type: u8, request_id: u16, content: &[u8]) -> Vec<u8> {
@@ -68,18 +69,29 @@ pub fn build_fastcgi_request_stream(
     params: &BTreeMap<String, String>,
     stdin_body: &[u8],
 ) -> Vec<u8> {
-    let mut stream = Vec::new();
+    build_fastcgi_request_stream_opts(request_id, params, stdin_body, false)
+}
+
+/// Builds a FastCGI binary stream with configurable `FCGI_KEEP_CONN` flag for connection pooling.
+pub fn build_fastcgi_request_stream_opts(
+    request_id: u16,
+    params: &BTreeMap<String, String>,
+    stdin_body: &[u8],
+    keep_conn: bool,
+) -> Vec<u8> {
+    let mut stream = Vec::with_capacity(128 + stdin_body.len() + params.len() * 48);
 
     // FCGI_BeginRequestBody: role (u16 BE), flags (u8), reserved[5]
     let mut begin_body = [0u8; 8];
     begin_body[0..2].copy_from_slice(&FCGI_RESPONDER.to_be_bytes());
+    begin_body[2] = if keep_conn { FCGI_KEEP_CONN } else { 0 };
     stream.extend_from_slice(&encode_fastcgi_record(
         FCGI_BEGIN_REQUEST,
         request_id,
         &begin_body,
     ));
 
-    let mut params_bytes = Vec::new();
+    let mut params_bytes = Vec::with_capacity(params.len() * 40);
     for (k, v) in params {
         params_bytes.extend_from_slice(&encode_fastcgi_name_value(k, v));
     }
@@ -167,6 +179,7 @@ pub fn parse_cgi_stdout_to_response(stdout: &[u8]) -> ProxiedResponse {
 
     let mut status = 200u16;
     let mut headers = BTreeMap::new();
+    let mut set_cookies = Vec::new();
     let header_str = String::from_utf8_lossy(header_bytes);
     for line in header_str.lines() {
         if let Some((k, v)) = line.split_once(':') {
@@ -177,7 +190,7 @@ pub fn parse_cgi_stdout_to_response(stdout: &[u8]) -> ProxiedResponse {
                     status = code;
                 }
             } else {
-                headers.insert(key, val);
+                crate::http_proxy::insert_proxied_header(&mut headers, &mut set_cookies, key, val);
             }
         }
     }
@@ -185,6 +198,7 @@ pub fn parse_cgi_stdout_to_response(stdout: &[u8]) -> ProxiedResponse {
     ProxiedResponse {
         status,
         headers,
+        set_cookies,
         body,
     }
 }
@@ -224,6 +238,88 @@ pub async fn forward_fastcgi_request(
     .await
 }
 
+async fn send_and_read_fastcgi_on_stream(
+    stream: &mut TcpStream,
+    clean_addr: &str,
+    payload: &[u8],
+) -> Result<(FastCgiOutput, bool)> {
+    stream
+        .write_all(payload)
+        .await
+        .map_err(|e| VinnetouError::Proxy(format!("FastCGI write error to {clean_addr}: {e}")))?;
+
+    let mut raw = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 8192];
+    let mut pos = 0usize;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut app_status = 0u32;
+    let mut ended = false;
+
+    loop {
+        while pos + 8 <= raw.len() {
+            let rec_type = raw[pos + 1];
+            let content_len = u16::from_be_bytes([raw[pos + 4], raw[pos + 5]]) as usize;
+            let padding_len = raw[pos + 6] as usize;
+            let total_len = 8 + content_len + padding_len;
+            if pos + total_len > raw.len() {
+                break;
+            }
+            let payload_slice = &raw[pos + 8..pos + 8 + content_len];
+            match rec_type {
+                FCGI_STDOUT => stdout.extend_from_slice(payload_slice),
+                FCGI_STDERR => stderr.extend_from_slice(payload_slice),
+                FCGI_END_REQUEST => {
+                    if payload_slice.len() >= 4 {
+                        app_status = u32::from_be_bytes([
+                            payload_slice[0],
+                            payload_slice[1],
+                            payload_slice[2],
+                            payload_slice[3],
+                        ]);
+                    }
+                    ended = true;
+                }
+                _ => {}
+            }
+            pos += total_len;
+            if ended {
+                return Ok((
+                    FastCgiOutput {
+                        app_status,
+                        stdout,
+                        stderr,
+                    },
+                    true,
+                ));
+            }
+        }
+
+        let n = stream.read(&mut tmp).await.map_err(|e| {
+            VinnetouError::Proxy(format!("FastCGI read error from {clean_addr}: {e}"))
+        })?;
+        if n == 0 {
+            if raw.is_empty() && !ended {
+                return Err(VinnetouError::Proxy(format!(
+                    "FastCGI backend {clean_addr} closed connection before sending response"
+                )));
+            }
+            if pos < raw.len() && pos + 8 > raw.len() {
+                return Err(VinnetouError::Proxy("Truncated FastCGI record payload".into()));
+            }
+            return Ok((
+                FastCgiOutput {
+                    app_status,
+                    stdout,
+                    stderr,
+                },
+                false,
+            ));
+        }
+        raw.extend_from_slice(&tmp[..n]);
+    }
+}
+
 async fn forward_fastcgi_via_pool(
     pool: &UpstreamPoolRuntime,
     client_ip: IpAddr,
@@ -233,6 +329,8 @@ async fn forward_fastcgi_via_pool(
     let max_attempts = (pool.config.retries as usize) + 1;
     let connect_timeout = Duration::from_millis(pool.config.connect_timeout_ms.max(100));
     let req_timeout = Duration::from_millis(pool.config.request_timeout_ms.max(500));
+    let keepalive_cap = pool.config.keepalive_connections;
+    let use_keepalive = keepalive_cap > 0;
     let mut excluded = Vec::new();
     let mut last_err = VinnetouError::Proxy(format!(
         "No healthy FastCGI backends available in pool '{}'",
@@ -250,23 +348,48 @@ async fn forward_fastcgi_via_pool(
             .address
             .strip_prefix("fcgi://")
             .unwrap_or(&lease.node.address);
-        let payload = build_fastcgi_request_stream(1, params, body);
+        let payload = build_fastcgi_request_stream_opts(1, params, body, use_keepalive);
+
         let res = async {
+            if use_keepalive {
+                if let Some(mut idle) = lease.node.take_idle_stream() {
+                    match tokio::time::timeout(
+                        req_timeout,
+                        send_and_read_fastcgi_on_stream(&mut idle, clean_addr, &payload),
+                    )
+                    .await
+                    {
+                        Ok(Ok((decoded, can_reuse))) => {
+                            if can_reuse {
+                                lease.node.put_idle_stream(idle, keepalive_cap);
+                            }
+                            return Ok::<ProxiedResponse, VinnetouError>(
+                                parse_cgi_stdout_to_response(&decoded.stdout),
+                            );
+                        }
+                        _ => {
+                            // Stale idle FastCGI socket; open a fresh socket transparently
+                        }
+                    }
+                }
+            }
+
             let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(clean_addr))
                 .await
                 .map_err(|_| VinnetouError::Proxy(format!("FastCGI connect timeout to {clean_addr}")))?
                 .map_err(|e| VinnetouError::Proxy(format!("FastCGI connect to {clean_addr} failed: {e}")))?;
+            let _ = stream.set_nodelay(true);
 
-            let raw = tokio::time::timeout(req_timeout, async {
-                stream.write_all(&payload).await?;
-                let mut out = Vec::with_capacity(4096);
-                stream.read_to_end(&mut out).await?;
-                Ok::<Vec<u8>, VinnetouError>(out)
-            })
+            let (decoded, can_reuse) = tokio::time::timeout(
+                req_timeout,
+                send_and_read_fastcgi_on_stream(&mut stream, clean_addr, &payload),
+            )
             .await
             .map_err(|_| VinnetouError::Proxy(format!("FastCGI request to {clean_addr} timed out")))??;
 
-            let decoded = decode_fastcgi_records(&raw)?;
+            if use_keepalive && can_reuse {
+                lease.node.put_idle_stream(stream, keepalive_cap);
+            }
             Ok::<ProxiedResponse, VinnetouError>(parse_cgi_stdout_to_response(&decoded.stdout))
         }
         .await;

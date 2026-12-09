@@ -122,6 +122,7 @@ impl WafEngine {
 
         let fast_any = AhoCorasick::builder()
             .ascii_case_insensitive(true)
+            .kind(Some(aho_corasick::AhoCorasickKind::DFA))
             .build(&all_lits)
             .expect("valid unified WAF Aho-Corasick literals");
 
@@ -197,7 +198,7 @@ impl WafEngine {
     }
 
     /// High-speed compiled WAF inspection avoiding per-request regex compilation
-    /// and using a single unified Aho-Corasick scan on clean traffic.
+    /// and using a zero-allocation unified Aho-Corasick scan on clean traffic.
     pub fn inspect_compiled(
         &self,
         cfg: &WafConfig,
@@ -206,15 +207,95 @@ impl WafEngine {
         headers: &BTreeMap<String, String>,
         body: &[u8],
     ) -> WafVerdict {
+        self.inspect_iter_compiled(
+            cfg,
+            custom_set,
+            uri,
+            || headers.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            body,
+        )
+    }
+
+    /// Zero-allocation iterator-based compiled WAF inspection for `http::HeaderMap` and `&BTreeMap`.
+    pub fn inspect_iter_compiled<'a, F, I>(
+        &self,
+        cfg: &WafConfig,
+        custom_set: Option<&RegexSet>,
+        uri: &str,
+        make_headers: F,
+        body: &[u8],
+    ) -> WafVerdict
+    where
+        F: Fn() -> I,
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
         if cfg.mode == WafMode::Off {
             return WafVerdict::Clean;
         }
 
-        let decoded_uri = percent_decode_cow(uri);
-        let has_plus = decoded_uri.as_bytes().contains(&b'+');
         let inspect_len = body.len().min(cfg.inspect_body_bytes);
 
-        let hdr_est: usize = headers.iter().map(|(k, v)| k.len() + v.len() + 2).sum();
+        // Zero-allocation fast path for clean Standard-mode traffic without custom regexes
+        if cfg.mode == WafMode::Standard && custom_set.is_none() {
+            let mut literal_hit = if uri == "/" {
+                false
+            } else {
+                let mut hit = self.fast_any.is_match(uri);
+                if !hit && uri.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+                    let decoded_uri = percent_decode_cow(uri);
+                    hit = self.fast_any.is_match(decoded_uri.as_ref());
+                    if !hit && decoded_uri.as_bytes().contains(&b'+') {
+                        let plus_decoded: String = decoded_uri
+                            .chars()
+                            .map(|c| if c == '+' { ' ' } else { c })
+                            .collect();
+                        hit = self.fast_any.is_match(&plus_decoded);
+                    }
+                }
+                hit
+            };
+            if !literal_hit {
+                for (k, v) in make_headers() {
+                    if !is_benign_header_name(k) && self.fast_any.is_match(k) {
+                        literal_hit = true;
+                        break;
+                    }
+                    if !is_benign_header_value(v) {
+                        if self.fast_any.is_match(v) {
+                            literal_hit = true;
+                            break;
+                        }
+                        if v.as_bytes().contains(&b'%') {
+                            let decoded_v = percent_decode_cow(v);
+                            if self.fast_any.is_match(decoded_v.as_ref()) {
+                                literal_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if !literal_hit && inspect_len > 0 {
+                let body_slice = &body[..inspect_len];
+                literal_hit = self.fast_any.is_match(body_slice);
+                if !literal_hit && body_slice.contains(&b'%') {
+                    let body_lossy = String::from_utf8_lossy(body_slice);
+                    let body_decoded = percent_decode_cow(&body_lossy);
+                    literal_hit = self.fast_any.is_match(body_decoded.as_ref());
+                }
+            }
+            if !literal_hit {
+                return WafVerdict::Clean;
+            }
+        }
+
+        let decoded_uri = percent_decode_cow(uri);
+        let has_plus = decoded_uri.as_bytes().contains(&b'+');
+
+        let hdr_est: usize = make_headers()
+            .into_iter()
+            .map(|(k, v)| k.len() + v.len() + 2)
+            .sum();
         let mut cap = uri.len() + hdr_est + inspect_len + 8;
         if decoded_uri.as_ref() != uri {
             cap += decoded_uri.len() + 1;
@@ -235,11 +316,20 @@ impl WafEngine {
                 haystack.push(if ch == '+' { ' ' } else { ch });
             }
         }
-        for (k, v) in headers {
+        for (k, v) in make_headers() {
             haystack.push('\n');
             haystack.push_str(k);
             haystack.push(':');
             haystack.push_str(v);
+            if v.as_bytes().contains(&b'%') {
+                let decoded_v = percent_decode_cow(v);
+                if decoded_v.as_ref() != v {
+                    haystack.push('\n');
+                    haystack.push_str(k);
+                    haystack.push(':');
+                    haystack.push_str(&decoded_v);
+                }
+            }
         }
         if inspect_len > 0 {
             haystack.push('\n');
@@ -248,7 +338,6 @@ impl WafEngine {
             haystack.push_str(&body_decoded);
         }
 
-        // Single-pass SIMD/DFA fast path: clean requests with no custom patterns return immediately.
         if cfg.mode == WafMode::Standard && custom_set.is_none() && !self.fast_any.is_match(&haystack)
         {
             return WafVerdict::Clean;
@@ -337,6 +426,7 @@ fn build_category(
 ) -> CategoryRules {
     let fast_literals = AhoCorasick::builder()
         .ascii_case_insensitive(true)
+        .kind(Some(aho_corasick::AhoCorasickKind::DFA))
         .build(literals)
         .expect("valid WAF Aho-Corasick literals");
     let patterns: Vec<&str> = rules.iter().map(|(_, p)| *p).collect();
@@ -348,4 +438,44 @@ fn build_category(
         regexes,
         rule_ids,
     }
+}
+
+#[inline]
+fn is_benign_header_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("user-agent")
+        || name.eq_ignore_ascii_case("accept")
+        || name.eq_ignore_ascii_case("accept-encoding")
+        || name.eq_ignore_ascii_case("accept-language")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("cache-control")
+        || name.eq_ignore_ascii_case("pragma")
+        || name.eq_ignore_ascii_case("upgrade-insecure-requests")
+        || name.eq_ignore_ascii_case("if-none-match")
+        || name.eq_ignore_ascii_case("if-modified-since")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("content-type")
+        || name.eq_ignore_ascii_case("sec-fetch-dest")
+        || name.eq_ignore_ascii_case("sec-fetch-mode")
+        || name.eq_ignore_ascii_case("sec-fetch-site")
+        || name.eq_ignore_ascii_case("sec-ch-ua")
+        || name.eq_ignore_ascii_case("sec-ch-ua-mobile")
+        || name.eq_ignore_ascii_case("sec-ch-ua-platform")
+}
+
+#[inline]
+fn is_benign_header_value(val: &str) -> bool {
+    matches!(
+        val,
+        "keep-alive"
+            | "close"
+            | "*/*"
+            | "gzip, deflate, br"
+            | "gzip, deflate, br, zstd"
+            | "br, zstd, gzip"
+            | "br"
+            | "gzip"
+            | "zstd"
+            | "deflate"
+    )
 }

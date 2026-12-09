@@ -2,7 +2,8 @@
 //! Compiler-style configuration diagnostics and validation engine (`vinnetou check`).
 
 use crate::model::{
-    RouteHandlerConfig, TlsMode, UpstreamProtocol, VinnetouConfig, VirtualHostConfig,
+    PrometheusListenScope, RouteHandlerConfig, TlsMode, UpstreamProtocol, VinnetouConfig,
+    VirtualHostConfig,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,32 @@ impl ValidationReport {
     }
 }
 
+/// Maximum Unix domain socket path byte length before hitting OS `SUN_LEN` (`sockaddr_un.sun_path` - 1).
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+
+/// Maximum Unix domain socket path byte length before hitting OS `SUN_LEN` (`sockaddr_un.sun_path` - 1).
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+
+fn max_unix_socket_path_bytes() -> usize {
+    MAX_UNIX_SOCKET_PATH_BYTES
+}
+
 /// Validates every section of `VinnetouConfig` and emits actionable diagnostics.
 pub fn validate_config(config: &VinnetouConfig) -> ValidationReport {
     let mut diags = Vec::new();
@@ -132,30 +159,55 @@ pub fn validate_config(config: &VinnetouConfig) -> ValidationReport {
     validate_tls_section("tls", &config.tls, &mut diags);
 
     if config.admin_ui.enabled {
-        if let Ok(addr) = config.admin_ui.bind_addr.parse::<SocketAddr>() {
-            if !addr.ip().is_loopback() && !config.admin_ui.allow_remote {
+        let bind_trimmed = config.admin_ui.bind_addr.trim();
+        let unix_only_mode = config.admin_ui.unix_socket.is_some()
+            && (bind_trimmed.is_empty() || bind_trimmed.eq_ignore_ascii_case("unix"));
+        if !unix_only_mode {
+            if let Ok(addr) = config.admin_ui.bind_addr.parse::<SocketAddr>() {
+                if !addr.ip().is_loopback() && !config.admin_ui.allow_remote {
+                    diags.push(ConfigDiagnostic {
+                        code: "E010".into(),
+                        severity: DiagnosticSeverity::Error,
+                        field_path: "admin_ui.bind_addr".into(),
+                        message: format!(
+                            "Admin UI bind_addr '{}' is non-loopback while allow_remote = false",
+                            addr
+                        ),
+                        hint: Some(
+                            "Bind to 127.0.0.1:9090 or explicitly set admin_ui.allow_remote = true"
+                                .into(),
+                        ),
+                    });
+                }
+            } else {
                 diags.push(ConfigDiagnostic {
-                    code: "E010".into(),
+                    code: "E011".into(),
                     severity: DiagnosticSeverity::Error,
                     field_path: "admin_ui.bind_addr".into(),
-                    message: format!(
-                        "Admin UI bind_addr '{}' is non-loopback while allow_remote = false",
-                        addr
-                    ),
-                    hint: Some(
-                        "Bind to 127.0.0.1:9090 or explicitly set admin_ui.allow_remote = true"
-                            .into(),
-                    ),
+                    message: format!("Invalid admin_ui.bind_addr '{}'", config.admin_ui.bind_addr),
+                    hint: Some("Use '127.0.0.1:9090' or 'unix' when admin_ui.unix_socket is set".into()),
                 });
             }
-        } else if config.admin_ui.unix_socket.is_none() {
-            diags.push(ConfigDiagnostic {
-                code: "E011".into(),
-                severity: DiagnosticSeverity::Error,
-                field_path: "admin_ui.bind_addr".into(),
-                message: format!("Invalid admin_ui.bind_addr '{}'", config.admin_ui.bind_addr),
-                hint: Some("Use '127.0.0.1:9090'".into()),
-            });
+        }
+
+        if let Some(ref sock) = config.admin_ui.unix_socket {
+            let trimmed = sock.trim();
+            let max_bytes = max_unix_socket_path_bytes();
+            if !trimmed.is_empty() && trimmed.len() > max_bytes {
+                diags.push(ConfigDiagnostic {
+                    code: "E013".into(),
+                    severity: DiagnosticSeverity::Error,
+                    field_path: "admin_ui.unix_socket".into(),
+                    message: format!(
+                        "admin_ui.unix_socket path '{}' is {} bytes, exceeding OS SUN_LEN limit ({max_bytes} bytes)",
+                        trimmed,
+                        trimmed.len()
+                    ),
+                    hint: Some(format!(
+                        "Use a shorter Unix socket path (<= {max_bytes} bytes), e.g. '/run/vinnetou/admin.sock'"
+                    )),
+                });
+            }
         }
 
         if config.admin_ui.allow_remote && config.admin_ui.auth_token.is_none() {
@@ -183,6 +235,20 @@ pub fn validate_config(config: &VinnetouConfig) -> ValidationReport {
     }
 
     validate_cidr_list("server.trusted_proxies", &config.server.trusted_proxies, &mut diags);
+    validate_cidr_list("observability.prometheus.allow_ips", &config.observability.prometheus.allow_ips, &mut diags);
+    if config.observability.prometheus.enabled
+        && config.observability.prometheus.listen == PrometheusListenScope::Public
+        && config.observability.prometheus.allow_ips.is_empty()
+        && !config.observability.prometheus.require_auth
+    {
+        diags.push(ConfigDiagnostic {
+            code: "W064".into(),
+            severity: DiagnosticSeverity::Warning,
+            field_path: "observability.prometheus.listen".into(),
+            message: "Prometheus /metrics is exposed on public listeners without allow_ips or require_auth".into(),
+            hint: Some("Set observability.prometheus.listen = \"admin\" (recommended), or configure allow_ips / require_auth = true".into()),
+        });
+    }
     validate_cidr_list("security.rate_limiting.exempt_cidrs", &config.security.rate_limiting.exempt_cidrs, &mut diags);
     validate_cidr_list("security.auth.ip_allowlist", &config.security.auth.ip_allowlist, &mut diags);
     validate_cidr_list("security.auth.ip_denylist", &config.security.auth.ip_denylist, &mut diags);
@@ -237,14 +303,64 @@ pub fn validate_config(config: &VinnetouConfig) -> ValidationReport {
         None
     };
 
+    let any_vhost_uses_global_http = !config.vhosts.is_empty()
+        && global_http_port.is_some_and(|gp| {
+            config.vhosts.iter().any(|vh| {
+                !vh.has_custom_ports() || vh.effective_http_ports().contains(&gp)
+            })
+        });
+    let any_vhost_uses_global_https = !config.vhosts.is_empty()
+        && global_https_port.is_some_and(|gsp| {
+            config.vhosts.iter().any(|vh| {
+                let effective_tls = vh.tls.as_ref().map(|t| t.mode).unwrap_or(config.tls.mode);
+                effective_tls != TlsMode::Off
+                    && (!vh.has_custom_ports() || vh.effective_https_ports().contains(&gsp))
+            })
+        });
+
     let mut http_ports_in_use = HashSet::new();
     let mut https_ports_in_use = HashSet::new();
     if let Some(p) = global_http_port {
-        http_ports_in_use.insert(p);
+        if config.server.bind_unused_global_ports || config.vhosts.is_empty() || any_vhost_uses_global_http {
+            http_ports_in_use.insert(p);
+        }
     }
     if config.tls.mode != TlsMode::Off {
         if let Some(p) = global_https_port {
-            https_ports_in_use.insert(p);
+            if config.server.bind_unused_global_ports || config.vhosts.is_empty() || any_vhost_uses_global_https {
+                https_ports_in_use.insert(p);
+            }
+        }
+    }
+
+    if !config.vhosts.is_empty() && config.server.bind_unused_global_ports {
+        if global_http_port.is_some() && !any_vhost_uses_global_http {
+            diags.push(ConfigDiagnostic {
+                code: "W062".into(),
+                severity: DiagnosticSeverity::Warning,
+                field_path: "server.listen".into(),
+                message: format!(
+                    "No VirtualHost is mapped to global HTTP listener '{}' (all vhosts define custom ports)",
+                    config.server.listen
+                ),
+                hint: Some("Map a VirtualHost to the global port or set server.bind_unused_global_ports = false".into()),
+            });
+        }
+        if config.tls.mode != TlsMode::Off {
+            if let Some(ref https_listen) = config.server.https_listen {
+                if !any_vhost_uses_global_https {
+                    diags.push(ConfigDiagnostic {
+                        code: "W062".into(),
+                        severity: DiagnosticSeverity::Warning,
+                        field_path: "server.https_listen".into(),
+                        message: format!(
+                            "No VirtualHost is mapped to global HTTPS listener '{}' (all vhosts define custom ports)",
+                            https_listen
+                        ),
+                        hint: Some("Map a VirtualHost to the global HTTPS port or set server.bind_unused_global_ports = false".into()),
+                    });
+                }
+            }
         }
     }
 
@@ -633,6 +749,44 @@ fn validate_vhost(
                 hint: Some("Specify explicit allowed origin URLs when allow_credentials = true".into()),
             });
         }
+    }
+
+    if vhost.php.enabled {
+        if let Some(ref addr) = vhost.php.fastcgi_addr {
+            if !addr.trim().is_empty() && !ctx.upstream_names.contains(addr) && !addr.contains(':') {
+                diags.push(ConfigDiagnostic {
+                    code: "E054".into(),
+                    severity: DiagnosticSeverity::Error,
+                    field_path: format!("vhosts[{v_idx}].php.fastcgi_addr"),
+                    message: format!(
+                        "PHP fastcgi_addr '{addr}' is neither a defined [[upstreams]] pool nor a valid host:port address"
+                    ),
+                    hint: Some("Leave fastcgi_addr unset for auto php-fpm/php-cgi detection, or provide e.g. '127.0.0.1:9000'".into()),
+                });
+            }
+        }
+    }
+
+    let has_php_index = vhost.index_files.iter().any(|f| {
+        let l = f.to_ascii_lowercase();
+        l.ends_with(".php") || l.ends_with(".phtml")
+    });
+    let has_php_handler = vhost.php.enabled
+        || vhost
+            .routes
+            .iter()
+            .any(|r| matches!(r.handler, RouteHandlerConfig::FastCgi { .. }));
+    if has_php_index && !has_php_handler {
+        diags.push(ConfigDiagnostic {
+            code: "W063".into(),
+            severity: DiagnosticSeverity::Warning,
+            field_path: format!("vhosts[{v_idx}].index_files"),
+            message: format!(
+                "VirtualHost '{}' lists a PHP index file in index_files without an active PHP/FastCGI handler",
+                vhost.id
+            ),
+            hint: Some("Enable [vhosts.php] (php.enabled = true) or add a '*.php' FastCGI route; otherwise static requests to .php files are blocked with 403 Forbidden".into()),
+        });
     }
 
     for (r_idx, rw) in vhost.rewrites.iter().enumerate() {

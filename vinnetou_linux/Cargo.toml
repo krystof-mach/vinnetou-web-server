@@ -1,0 +1,57 @@
+[package]
+name = "vinnetou-linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Linux-native high-performance Vinnetou Web Server runtime with SO_REUSEPORT, io_uring, mimalloc, FHS layout, and systemd integration"
+
+[lib]
+name = "vinnetou_linux"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vinnetou-linux"
+path = "src/main.rs"
+
+[features]
+default = ["mimalloc-alloc", "uring"]
+mimalloc-alloc = ["dep:mimalloc"]
+jemalloc-alloc = ["dep:tikv-jemallocator"]
+uring = ["dep:io-uring"]
+
+[dependencies]
+vinnetou-core = { workspace = true }
+vinnetou-config = { workspace = true }
+vinnetou-tls = { workspace = true }
+vinnetou-security = { workspace = true }
+vinnetou-http = { workspace = true }
+vinnetou-plugins = { workspace = true }
+vinnetou-ui = { workspace = true }
+
+tokio = { workspace = true }
+bytes = { workspace = true }
+httparse = { workspace = true }
+toml = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+parking_lot = { workspace = true }
+socket2 = { workspace = true }
+chrono = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mimalloc = { version = "0.1", default-features = false, optional = true }
+tikv-jemallocator = { version = "0.6", optional = true }
+io-uring = { version = "0.7", optional = true }
+rustix = { version = "1.1", features = ["process", "thread", "event", "fs", "net", "time"] }
+libc = "0.2"
+slab = "0.4"
+
+[dev-dependencies]
+tempfile = "3.13"
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }

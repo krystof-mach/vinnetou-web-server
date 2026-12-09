@@ -250,11 +250,29 @@ pub async fn evaluate_forward_auth(
     uri: &str,
     headers: &BTreeMap<String, String>,
 ) -> AuthDecision {
+    if cfg.url.trim_start().starts_with("https://") {
+        return AuthDecision::Deny {
+            status: 502,
+            www_authenticate: None,
+            reason: "Forward-Auth URL must use plain http:// transport".into(),
+        };
+    }
     let trimmed = cfg.url.strip_prefix("http://").unwrap_or(&cfg.url);
     let (host_port, path) = trimmed
         .split_once('/')
         .map(|(hp, p)| (hp, format!("/{p}")))
         .unwrap_or((trimmed, "/".to_string()));
+    if has_crlf_or_nul(host_port)
+        || has_crlf_or_nul(&path)
+        || has_crlf_or_nul(method)
+        || has_crlf_or_nul(uri)
+    {
+        return AuthDecision::Deny {
+            status: 400,
+            www_authenticate: None,
+            reason: "Invalid control characters in Forward-Auth request".into(),
+        };
+    }
     let addr = if host_port.contains(':') {
         host_port.to_string()
     } else {
@@ -271,7 +289,10 @@ pub async fn evaluate_forward_auth(
             "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nX-Forwarded-Method: {method}\r\nX-Forwarded-Uri: {uri}\r\nX-Forwarded-For: {client_ip}\r\nConnection: close\r\n"
         );
         for (k, v) in headers {
-            if k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie") {
+            if (k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("cookie"))
+                && !has_crlf_or_nul(k)
+                && !has_crlf_or_nul(v)
+            {
                 req.push_str(&format!("{k}: {v}\r\n"));
             }
         }
@@ -359,14 +380,41 @@ fn verify_basic_credentials(cfg: &AuthConfig, header_val: &str) -> bool {
             return false;
         }
         if let Some(expected_hex) = u.password.strip_prefix("sha256:") {
+            let Some(expected_bytes) = decode_sha256_hex(expected_hex.trim()) else {
+                return false;
+            };
             let mut hasher = Sha256::new();
             hasher.update(pass.as_bytes());
-            let actual_hex = format!("{:x}", hasher.finalize());
-            constant_time_eq(actual_hex.as_bytes(), expected_hex.as_bytes())
+            let digest = hasher.finalize();
+            constant_time_eq(digest.as_slice(), &expected_bytes)
         } else {
             constant_time_eq(pass.as_bytes(), u.password.as_bytes())
         }
     })
+}
+
+fn decode_sha256_hex(hex_str: &str) -> Option<[u8; 32]> {
+    let bytes = hex_str.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (idx, chunk) in bytes.chunks_exact(2).enumerate() {
+        let hi = hex_nibble(chunk[0])?;
+        let lo = hex_nibble(chunk[1])?;
+        out[idx] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Validates an HS256 JWT token using `hmac` + `sha2`.
@@ -438,7 +486,13 @@ pub fn verify_jwt_hs256(
     Ok(claims.sub)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+#[inline]
+fn has_crlf_or_nul(s: &str) -> bool {
+    s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+}
+
+/// Constant-time byte slice comparison preventing timing side-channels on token/hash checks.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

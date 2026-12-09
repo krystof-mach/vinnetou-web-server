@@ -1,14 +1,42 @@
 #![forbid(unsafe_code)]
-//! Lock-free atomic telemetry counters, latency histograms, and security block log ring buffer.
+//! Lock-free striped telemetry counters, latency histograms, and security block log ring buffer.
 
 use chrono::{DateTime, Utc};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::ops::Deref;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
+const STRIPES: usize = 64;
 const MAX_SECURITY_EVENTS: usize = 200;
+
+static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_STRIPE: Cell<usize> = Cell::new(NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) & (STRIPES - 1));
+}
+
+#[inline]
+fn current_stripe_idx() -> usize {
+    THREAD_STRIPE.with(|s| s.get())
+}
+
+/// Safe 64-byte cache-line padding wrapper preventing false sharing across worker cores.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub struct CachePadded<T>(pub T);
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 /// Recorded security block or rate-limit event displayed in the Web GUI and audit stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +86,21 @@ impl LatencyBuckets {
     }
 }
 
+/// Cache-line aligned per-thread metrics shard eliminating cross-core atomic contention.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct MetricsStripe {
+    total_requests: AtomicU64,
+    active_connections: AtomicI64,
+    bytes_received: AtomicU64,
+    bytes_sent: AtomicU64,
+    status_2xx: AtomicU64,
+    status_3xx: AtomicU64,
+    status_4xx: AtomicU64,
+    status_5xx: AtomicU64,
+    latency: LatencyBuckets,
+}
+
 /// Serializable point-in-time snapshot of all telemetry metrics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
@@ -95,20 +138,12 @@ pub struct LatencyBucketCounts {
 #[derive(Debug)]
 pub struct TelemetryRegistry {
     started_at: Instant,
-    pub total_requests: AtomicU64,
-    pub active_connections: AtomicI64,
-    pub bytes_received: AtomicU64,
-    pub bytes_sent: AtomicU64,
-    pub status_2xx: AtomicU64,
-    pub status_3xx: AtomicU64,
-    pub status_4xx: AtomicU64,
-    pub status_5xx: AtomicU64,
+    stripes: Box<[MetricsStripe]>,
     pub waf_blocks: AtomicU64,
     pub rate_limit_drops: AtomicU64,
     pub slowloris_drops: AtomicU64,
-    pub tls_handshakes: AtomicU64,
+    pub tls_handshakes: CachePadded<AtomicU64>,
     pub plugin_invocations: AtomicU64,
-    pub latency: LatencyBuckets,
     security_events: RwLock<VecDeque<SecurityBlockEvent>>,
 }
 
@@ -121,55 +156,70 @@ impl Default for TelemetryRegistry {
 impl TelemetryRegistry {
     /// Creates a zeroed telemetry registry anchored to the current instant.
     pub fn new() -> Self {
+        let mut stripes = Vec::with_capacity(STRIPES);
+        for _ in 0..STRIPES {
+            stripes.push(MetricsStripe::default());
+        }
         Self {
             started_at: Instant::now(),
-            total_requests: AtomicU64::new(0),
-            active_connections: AtomicI64::new(0),
-            bytes_received: AtomicU64::new(0),
-            bytes_sent: AtomicU64::new(0),
-            status_2xx: AtomicU64::new(0),
-            status_3xx: AtomicU64::new(0),
-            status_4xx: AtomicU64::new(0),
-            status_5xx: AtomicU64::new(0),
+            stripes: stripes.into_boxed_slice(),
             waf_blocks: AtomicU64::new(0),
             rate_limit_drops: AtomicU64::new(0),
             slowloris_drops: AtomicU64::new(0),
-            tls_handshakes: AtomicU64::new(0),
+            tls_handshakes: CachePadded(AtomicU64::new(0)),
             plugin_invocations: AtomicU64::new(0),
-            latency: LatencyBuckets::default(),
             security_events: RwLock::new(VecDeque::with_capacity(MAX_SECURITY_EVENTS)),
         }
     }
 
     #[inline]
     pub fn inc_connections(&self) {
-        self.active_connections.fetch_add(1, Ordering::Relaxed);
+        self.stripes[current_stripe_idx()]
+            .active_connections
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
     pub fn dec_connections(&self) {
-        self.active_connections.fetch_sub(1, Ordering::Relaxed);
+        self.stripes[current_stripe_idx()]
+            .active_connections
+            .fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Records completed HTTP request metrics.
+    /// Returns summed active connections across all worker stripes.
+    #[inline]
+    pub fn active_connections_approx(&self) -> i64 {
+        let mut total = 0i64;
+        for s in self.stripes.iter() {
+            total += s.active_connections.load(Ordering::Relaxed);
+        }
+        total.max(0)
+    }
+
+    /// Records completed HTTP request metrics into the thread-local stripe.
     #[inline]
     pub fn record_request(&self, status: u16, bytes_in: u64, bytes_out: u64, latency_us: u64) {
-        self.total_requests.fetch_add(1, Ordering::Relaxed);
-        self.bytes_received.fetch_add(bytes_in, Ordering::Relaxed);
-        self.bytes_sent.fetch_add(bytes_out, Ordering::Relaxed);
-        self.latency.record_us(latency_us);
+        let s = &self.stripes[current_stripe_idx()];
+        s.total_requests.fetch_add(1, Ordering::Relaxed);
+        if bytes_in > 0 {
+            s.bytes_received.fetch_add(bytes_in, Ordering::Relaxed);
+        }
+        if bytes_out > 0 {
+            s.bytes_sent.fetch_add(bytes_out, Ordering::Relaxed);
+        }
+        s.latency.record_us(latency_us);
         match status {
             200..=299 => {
-                self.status_2xx.fetch_add(1, Ordering::Relaxed);
+                s.status_2xx.fetch_add(1, Ordering::Relaxed);
             }
             300..=399 => {
-                self.status_3xx.fetch_add(1, Ordering::Relaxed);
+                s.status_3xx.fetch_add(1, Ordering::Relaxed);
             }
             400..=499 => {
-                self.status_4xx.fetch_add(1, Ordering::Relaxed);
+                s.status_4xx.fetch_add(1, Ordering::Relaxed);
             }
             500..=599 => {
-                self.status_5xx.fetch_add(1, Ordering::Relaxed);
+                s.status_5xx.fetch_add(1, Ordering::Relaxed);
             }
             _ => {}
         }
@@ -198,8 +248,42 @@ impl TelemetryRegistry {
 
     /// Returns a consistent snapshot of counters and recent security events.
     pub fn snapshot(&self) -> TelemetrySnapshot {
-        let count = self.latency.count.load(Ordering::Relaxed);
-        let total_us = self.latency.total_us.load(Ordering::Relaxed);
+        let mut total_requests = 0u64;
+        let mut active_connections = 0i64;
+        let mut bytes_received = 0u64;
+        let mut bytes_sent = 0u64;
+        let mut status_2xx = 0u64;
+        let mut status_3xx = 0u64;
+        let mut status_4xx = 0u64;
+        let mut status_5xx = 0u64;
+        let mut le_100us = 0u64;
+        let mut le_500us = 0u64;
+        let mut le_1ms = 0u64;
+        let mut le_5ms = 0u64;
+        let mut le_25ms = 0u64;
+        let mut gt_25ms = 0u64;
+        let mut total_us = 0u64;
+        let mut count = 0u64;
+
+        for s in self.stripes.iter() {
+            total_requests += s.total_requests.load(Ordering::Relaxed);
+            active_connections += s.active_connections.load(Ordering::Relaxed);
+            bytes_received += s.bytes_received.load(Ordering::Relaxed);
+            bytes_sent += s.bytes_sent.load(Ordering::Relaxed);
+            status_2xx += s.status_2xx.load(Ordering::Relaxed);
+            status_3xx += s.status_3xx.load(Ordering::Relaxed);
+            status_4xx += s.status_4xx.load(Ordering::Relaxed);
+            status_5xx += s.status_5xx.load(Ordering::Relaxed);
+            le_100us += s.latency.le_100us.load(Ordering::Relaxed);
+            le_500us += s.latency.le_500us.load(Ordering::Relaxed);
+            le_1ms += s.latency.le_1ms.load(Ordering::Relaxed);
+            le_5ms += s.latency.le_5ms.load(Ordering::Relaxed);
+            le_25ms += s.latency.le_25ms.load(Ordering::Relaxed);
+            gt_25ms += s.latency.gt_25ms.load(Ordering::Relaxed);
+            total_us += s.latency.total_us.load(Ordering::Relaxed);
+            count += s.latency.count.load(Ordering::Relaxed);
+        }
+
         let avg_latency_us = if count == 0 {
             0.0
         } else {
@@ -208,14 +292,14 @@ impl TelemetryRegistry {
 
         TelemetrySnapshot {
             uptime_secs: self.started_at.elapsed().as_secs(),
-            total_requests: self.total_requests.load(Ordering::Relaxed),
-            active_connections: self.active_connections.load(Ordering::Relaxed),
-            bytes_received: self.bytes_received.load(Ordering::Relaxed),
-            bytes_sent: self.bytes_sent.load(Ordering::Relaxed),
-            status_2xx: self.status_2xx.load(Ordering::Relaxed),
-            status_3xx: self.status_3xx.load(Ordering::Relaxed),
-            status_4xx: self.status_4xx.load(Ordering::Relaxed),
-            status_5xx: self.status_5xx.load(Ordering::Relaxed),
+            total_requests,
+            active_connections: active_connections.max(0),
+            bytes_received,
+            bytes_sent,
+            status_2xx,
+            status_3xx,
+            status_4xx,
+            status_5xx,
             waf_blocks: self.waf_blocks.load(Ordering::Relaxed),
             rate_limit_drops: self.rate_limit_drops.load(Ordering::Relaxed),
             slowloris_drops: self.slowloris_drops.load(Ordering::Relaxed),
@@ -223,12 +307,12 @@ impl TelemetryRegistry {
             plugin_invocations: self.plugin_invocations.load(Ordering::Relaxed),
             avg_latency_us,
             latency_buckets: LatencyBucketCounts {
-                le_100us: self.latency.le_100us.load(Ordering::Relaxed),
-                le_500us: self.latency.le_500us.load(Ordering::Relaxed),
-                le_1ms: self.latency.le_1ms.load(Ordering::Relaxed),
-                le_5ms: self.latency.le_5ms.load(Ordering::Relaxed),
-                le_25ms: self.latency.le_25ms.load(Ordering::Relaxed),
-                gt_25ms: self.latency.gt_25ms.load(Ordering::Relaxed),
+                le_100us,
+                le_500us,
+                le_1ms,
+                le_5ms,
+                le_25ms,
+                gt_25ms,
             },
             recent_security_events: self.security_events.read().iter().cloned().collect(),
         }

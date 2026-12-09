@@ -8,7 +8,10 @@ pub mod vpkg;
 pub mod wasm_runtime;
 
 pub use lua_runtime::LuaPluginRunner;
-pub use manager::{scaffold_plugin_project, ActivePlugin, PluginManager, PluginSummary};
+pub use manager::{
+    scaffold_plugin_project, ActivePlugin, PluginManager, PluginSummary, UninstallAuthDecision,
+};
+pub use vinnetou_sdk::HookStage;
 pub use vpkg::{
     build_vpkg, compute_vpkg_digest, load_vpkg_file, parse_and_verify_vpkg, write_vpkg_file,
     UnpackedVpkg, VpkgPackage,
@@ -217,5 +220,101 @@ mod tests {
             .unwrap();
         assert!(proj.join("plugin.toml").exists());
         assert!(proj.join("src/lib.rs").exists());
+    }
+
+    #[test]
+    fn regression_lua_infinite_loop_halts_with_fuel_error() {
+        let mgr = PluginManager::new(Arc::new(TelemetryRegistry::new()));
+        let mut req = HttpRequestContext::new("GET", "/test", "localhost");
+        let mut resp = None;
+        let res = mgr.execute_inline_lua(
+            "while true do end",
+            HookStage::OnRequestHeaders,
+            &mut req,
+            &mut resp,
+        );
+        assert!(
+            res.is_err(),
+            "expected Lua infinite loop to fail via fuel exhaustion"
+        );
+    }
+
+    #[test]
+    fn regression_wasm_oob_out_ptr_len_fails_without_oom_panic() {
+        fn encode_section(id: u8, payload: &[u8], out: &mut Vec<u8>) {
+            out.push(id);
+            let mut len = payload.len();
+            loop {
+                let mut byte = (len & 0x7f) as u8;
+                len >>= 7;
+                if len != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if len == 0 {
+                    break;
+                }
+            }
+            out.extend_from_slice(payload);
+        }
+
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // Type section: (i32)->i32 and (i32, i32)->i64
+        encode_section(
+            1,
+            &[
+                0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7e,
+            ],
+            &mut wasm,
+        );
+        // Function section: func 0 -> type 0, func 1 -> type 1
+        encode_section(3, &[0x02, 0x00, 0x01], &mut wasm);
+        // Memory section: 1 memory, min 1 page (64 KiB)
+        encode_section(5, &[0x01, 0x00, 0x01], &mut wasm);
+        // Export section: memory, vinnetou_alloc, vinnetou_on_hook
+        let mut exports = vec![0x03];
+        exports.push(6);
+        exports.extend_from_slice(b"memory");
+        exports.extend_from_slice(&[0x02, 0x00]);
+        exports.push(14);
+        exports.extend_from_slice(b"vinnetou_alloc");
+        exports.extend_from_slice(&[0x00, 0x00]);
+        exports.push(16);
+        exports.extend_from_slice(b"vinnetou_on_hook");
+        exports.extend_from_slice(&[0x00, 0x01]);
+        encode_section(7, &exports, &mut wasm);
+        // Code section:
+        // body 0: vinnetou_alloc returns 0
+        // body 1: vinnetou_on_hook returns i64 = (out_ptr=0 << 32) | out_len=u32::MAX (4294967295)
+        let code = [
+            0x02, // count
+            0x04, 0x00, 0x41, 0x00, 0x0b, // body 0
+            0x08, 0x00, 0x42, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x0b, // body 1
+        ];
+        encode_section(10, &code, &mut wasm);
+
+        let manifest = PluginManifest {
+            id: "test-oob-wasm".into(),
+            name: "test-oob-wasm".into(),
+            version: "0.1.0".into(),
+            author: "test".into(),
+            description: "oob test".into(),
+            license_tier: LicenseTier::CommunityFree,
+            abi_version: 1,
+            runtime: PluginRuntimeKind::Wasm,
+            entry_file: "plugin.wasm".into(),
+            hooks: vec![HookStage::OnRequestHeaders],
+            settings_schema: None,
+            required_entitlements: Vec::new(),
+        };
+
+        let instance = WasmPluginInstance::compile(manifest, &wasm, serde_json::Value::Null)
+            .expect("valid minimal wasm compiles");
+        let req = HttpRequestContext::new("GET", "/test", "localhost");
+        let res = instance.execute_hook(HookStage::OnRequestHeaders, &req, None);
+        assert!(
+            res.is_err(),
+            "expected out-of-bounds Wasm ABI return pointer/len to return Err safely"
+        );
     }
 }

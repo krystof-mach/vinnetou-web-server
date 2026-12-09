@@ -10,8 +10,8 @@ use rustls::server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
-use vinnetou_config::{TlsMode, TlsVersion, VinnetouConfig};
+use std::sync::{Arc, OnceLock};
+use vinnetou_config::{LocalCaConfig, TlsMode, TlsVersion, VinnetouConfig};
 use vinnetou_core::{Result, VinnetouError};
 
 /// Live certificate status record displayed in the Web GUI TLS Manager and CLI.
@@ -42,35 +42,59 @@ struct TlsRoutingTable {
 /// Lock-free dynamic SNI resolver backing all HTTPS listeners (`Auto`, `Local`, `Custom`, `Off`).
 pub struct DynamicSniResolver {
     table: ArcSwap<TlsRoutingTable>,
-    local_ca: Arc<LocalCaManager>,
+    local_ca_cfg: LocalCaConfig,
+    local_ca: OnceLock<Arc<LocalCaManager>>,
     acme: Arc<AcmeManager>,
 }
 
 impl std::fmt::Debug for DynamicSniResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DynamicSniResolver")
-            .field("local_ca", &self.local_ca)
+            .field("local_ca", &self.local_ca.get())
             .finish()
     }
 }
 
+fn config_needs_local_ca(config: &VinnetouConfig) -> bool {
+    if matches!(config.tls.mode, TlsMode::Local | TlsMode::Auto) {
+        return true;
+    }
+    config.vhosts.iter().any(|vh| {
+        let mode = vh.tls.as_ref().map(|t| t.mode).unwrap_or(config.tls.mode);
+        matches!(mode, TlsMode::Local | TlsMode::Auto)
+    })
+}
+
 impl DynamicSniResolver {
-    /// Builds a resolver from `VinnetouConfig` and provisions initial local/custom/ACME certs.
+    /// Builds a resolver from `VinnetouConfig` and lazily provisions Local CA only when needed.
     pub fn from_config(config: &VinnetouConfig) -> Result<Self> {
-        let local_ca = Arc::new(LocalCaManager::load_or_init(config.tls.local_ca.clone())?);
         let acme = Arc::new(AcmeManager::new(config.tls.acme.clone())?);
         let resolver = Self {
             table: ArcSwap::from_pointee(TlsRoutingTable::default()),
-            local_ca,
+            local_ca_cfg: config.tls.local_ca.clone(),
+            local_ca: OnceLock::new(),
             acme,
         };
         resolver.reload_from_config(config)?;
         Ok(resolver)
     }
 
+    fn ensure_local_ca(&self) -> Result<&Arc<LocalCaManager>> {
+        if let Some(ca) = self.local_ca.get() {
+            return Ok(ca);
+        }
+        let mgr = Arc::new(LocalCaManager::load_or_init(self.local_ca_cfg.clone())?);
+        let _ = self.local_ca.set(mgr);
+        Ok(self.local_ca.get().expect("local_ca OnceLock initialized"))
+    }
+
     /// Rebuilds the SNI routing table atomically without dropping active TLS connections.
     pub fn reload_from_config(&self, config: &VinnetouConfig) -> Result<()> {
         let mut next = TlsRoutingTable::default();
+        let needs_ca = config_needs_local_ca(config);
+        if needs_ca {
+            let _ = self.ensure_local_ca()?;
+        }
 
         for vhost in &config.vhosts {
             let effective_tls = vhost.tls.as_ref().unwrap_or(&config.tls);
@@ -90,12 +114,13 @@ impl DynamicSniResolver {
                     });
                 }
                 TlsMode::Local => {
+                    let ca = self.ensure_local_ca()?;
                     let primary = vhost
                         .domains
                         .first()
                         .cloned()
                         .unwrap_or_else(|| "localhost".to_string());
-                    let leaf = self.local_ca.issue_or_get_leaf(&primary, &vhost.domains)?;
+                    let leaf = ca.issue_or_get_leaf(&primary, &vhost.domains)?;
                     for d in &vhost.domains {
                         let lower = d.to_ascii_lowercase();
                         next.vhost_modes.insert(lower.clone(), TlsMode::Local);
@@ -168,7 +193,8 @@ impl DynamicSniResolver {
                         );
                     } else {
                         // Serve a temporary local cert until ACME HTTP-01/ALPN-01 completes
-                        let fallback = self.local_ca.issue_or_get_leaf(&primary, &vhost.domains)?;
+                        let ca = self.ensure_local_ca()?;
+                        let fallback = ca.issue_or_get_leaf(&primary, &vhost.domains)?;
                         for d in &vhost.domains {
                             Self::insert_cert(
                                 &mut next,
@@ -197,9 +223,8 @@ impl DynamicSniResolver {
         }
 
         if next.default_key.is_none() && config.tls.mode != TlsMode::Off {
-            let leaf = self
-                .local_ca
-                .issue_or_get_leaf("localhost", &["127.0.0.1".into()])?;
+            let ca = self.ensure_local_ca()?;
+            let leaf = ca.issue_or_get_leaf("localhost", &["127.0.0.1".into()])?;
             next.default_key = Some(leaf.certified_key);
         }
 
@@ -257,21 +282,30 @@ impl DynamicSniResolver {
             return Some(exact.clone());
         }
         for (suffix, key) in &table.wildcards {
-            if sni.ends_with(suffix.as_str()) {
-                return Some(key.clone());
+            if let Some(prefix) = sni.strip_suffix(suffix.as_str()) {
+                if !prefix.is_empty() && !prefix.contains('.') {
+                    return Some(key.clone());
+                }
             }
         }
         if let Some(TlsMode::Local) = table.vhost_modes.get(&sni) {
             let extra = table.vhost_sans.get(&sni).map(Vec::as_slice).unwrap_or(&[]);
-            if let Ok(bundle) = self.local_ca.issue_or_get_leaf(&sni, extra) {
-                return Some(bundle.certified_key);
+            if let Ok(ca) = self.ensure_local_ca() {
+                if let Ok(bundle) = ca.issue_or_get_leaf(&sni, extra) {
+                    return Some(bundle.certified_key);
+                }
             }
         }
         table.default_key.clone()
     }
 
     pub fn local_ca(&self) -> &Arc<LocalCaManager> {
-        &self.local_ca
+        self.local_ca.get_or_init(|| {
+            Arc::new(
+                LocalCaManager::load_or_init(self.local_ca_cfg.clone())
+                    .expect("Failed to initialize LocalCaManager on demand"),
+            )
+        })
     }
 
     pub fn acme(&self) -> &Arc<AcmeManager> {

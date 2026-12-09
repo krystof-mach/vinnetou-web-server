@@ -3,12 +3,16 @@
 
 use crate::auth::IpCidr;
 use dashmap::DashMap;
-use parking_lot::Mutex;
+use std::cell::Cell;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vinnetou_config::RateLimitConfig;
+
+thread_local! {
+    static LOCAL_EVICT_OPS: Cell<u32> = const { Cell::new(0) };
+}
 
 /// Result of a GCRA rate-limit evaluation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,10 +28,10 @@ pub enum RateLimitDecision {
     },
 }
 
-/// Lock-free per-IP GCRA rate limiter and concurrent connection capper.
+/// Lock-free per-IP GCRA rate limiter and concurrent connection capper with bounded IP eviction.
 pub struct GcraRateLimiter {
     started_at: Instant,
-    buckets: DashMap<IpAddr, Mutex<u64>>,
+    buckets: DashMap<IpAddr, AtomicU64>,
     active_conns: DashMap<IpAddr, Arc<AtomicU32>>,
 }
 
@@ -41,26 +45,55 @@ impl GcraRateLimiter {
     pub fn new() -> Self {
         Self {
             started_at: Instant::now(),
-            buckets: DashMap::new(),
-            active_conns: DashMap::new(),
+            buckets: DashMap::with_shard_amount(64),
+            active_conns: DashMap::with_shard_amount(64),
         }
     }
 
     /// Evaluates one incoming request against GCRA `(requests_per_second, burst)` at the current time.
     pub fn check_request(&self, ip: IpAddr, cfg: &RateLimitConfig) -> RateLimitDecision {
+        if !cfg.enabled || cfg.requests_per_second == 0 {
+            return RateLimitDecision::Allowed {
+                limit: cfg.burst,
+                remaining: cfg.burst,
+                reset_secs: 0,
+            };
+        }
+        if is_exempt_ip(ip, &cfg.exempt_cidrs) {
+            return RateLimitDecision::Allowed {
+                limit: cfg.burst,
+                remaining: cfg.burst,
+                reset_secs: 0,
+            };
+        }
         let now_ns = self.started_at.elapsed().as_nanos() as u64;
-        self.check_request_at(ip, cfg, now_ns)
+        self.check_request_at_inner(ip, cfg, now_ns)
     }
 
-    /// Pre-compiled variant avoiding repeated CIDR parsing per request.
+    /// Pre-compiled variant avoiding repeated CIDR parsing and clock reads for exempt traffic.
+    #[inline]
     pub fn check_request_compiled(
         &self,
         ip: IpAddr,
         cfg: &RateLimitConfig,
         exempt_cidrs: &[IpCidr],
     ) -> RateLimitDecision {
+        if !cfg.enabled || cfg.requests_per_second == 0 {
+            return RateLimitDecision::Allowed {
+                limit: cfg.burst,
+                remaining: cfg.burst,
+                reset_secs: 0,
+            };
+        }
+        if exempt_cidrs.iter().any(|c| c.contains(ip)) {
+            return RateLimitDecision::Allowed {
+                limit: cfg.burst,
+                remaining: cfg.burst,
+                reset_secs: 0,
+            };
+        }
         let now_ns = self.started_at.elapsed().as_nanos() as u64;
-        self.check_request_at_compiled(ip, cfg, exempt_cidrs, now_ns)
+        self.check_request_at_inner(ip, cfg, now_ns)
     }
 
     /// Deterministic timestamp variant of GCRA evaluation (expressed in nanoseconds since boot).
@@ -87,30 +120,6 @@ impl GcraRateLimiter {
         self.check_request_at_inner(ip, cfg, now_ns)
     }
 
-    fn check_request_at_compiled(
-        &self,
-        ip: IpAddr,
-        cfg: &RateLimitConfig,
-        exempt_cidrs: &[IpCidr],
-        now_ns: u64,
-    ) -> RateLimitDecision {
-        if !cfg.enabled || cfg.requests_per_second == 0 {
-            return RateLimitDecision::Allowed {
-                limit: cfg.burst,
-                remaining: cfg.burst,
-                reset_secs: 0,
-            };
-        }
-        if exempt_cidrs.iter().any(|c| c.contains(ip)) {
-            return RateLimitDecision::Allowed {
-                limit: cfg.burst,
-                remaining: cfg.burst,
-                reset_secs: 0,
-            };
-        }
-        self.check_request_at_inner(ip, cfg, now_ns)
-    }
-
     fn check_request_at_inner(
         &self,
         ip: IpAddr,
@@ -122,38 +131,79 @@ impl GcraRateLimiter {
         let emission_interval_ns = 1_000_000_000u64 / rps;
         let delay_tolerance_ns = emission_interval_ns.saturating_mul(burst);
 
-        let entry = self
-            .buckets
-            .entry(ip)
-            .or_insert_with(|| Mutex::new(now_ns));
-        let mut tat = entry.lock();
+        let cas_update = |tat_atomic: &AtomicU64| -> std::result::Result<u64, u64> {
+            let mut cur = tat_atomic.load(Ordering::Relaxed);
+            loop {
+                let next_tat = cur.max(now_ns).saturating_add(emission_interval_ns);
+                let debt = next_tat.saturating_sub(now_ns);
+                if debt > delay_tolerance_ns {
+                    let wait_ns = debt.saturating_sub(delay_tolerance_ns);
+                    let retry_after_secs = ((wait_ns + 999_999_999) / 1_000_000_000).max(1);
+                    return Err(retry_after_secs);
+                }
+                match tat_atomic.compare_exchange_weak(
+                    cur,
+                    next_tat,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return Ok(debt),
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
 
-        let next_tat = (*tat).max(now_ns).saturating_add(emission_interval_ns);
-        let projected_debt = next_tat.saturating_sub(now_ns);
-        if projected_debt > delay_tolerance_ns {
-            let wait_ns = projected_debt.saturating_sub(delay_tolerance_ns);
-            let retry_after_secs = ((wait_ns + 999_999_999) / 1_000_000_000).max(1);
-            return RateLimitDecision::Rejected {
+        // Read-lock fast path for known IPs; only acquire shard write lock on first sighting.
+        let outcome = if let Some(existing) = self.buckets.get(&ip) {
+            cas_update(existing.value())
+        } else {
+            let entry = self
+                .buckets
+                .entry(ip)
+                .or_insert_with(|| AtomicU64::new(now_ns));
+            cas_update(entry.value())
+        };
+
+        self.maybe_evict(now_ns);
+
+        match outcome {
+            Ok(projected_debt) => {
+                let remaining = delay_tolerance_ns
+                    .saturating_sub(projected_debt)
+                    .checked_div(emission_interval_ns)
+                    .unwrap_or(0) as u32;
+                let reset_secs = Duration::from_nanos(projected_debt).as_secs();
+
+                RateLimitDecision::Allowed {
+                    limit: cfg.burst,
+                    remaining,
+                    reset_secs,
+                }
+            }
+            Err(retry_after_secs) => RateLimitDecision::Rejected {
                 retry_after_secs,
                 reason: format!(
                     "Rate limit exceeded ({} req/s, burst {})",
                     cfg.requests_per_second, cfg.burst
                 ),
-            };
+            },
         }
+    }
 
-        *tat = next_tat;
-
-        let remaining = delay_tolerance_ns
-            .saturating_sub(projected_debt)
-            .checked_div(emission_interval_ns)
-            .unwrap_or(0) as u32;
-        let reset_secs = Duration::from_nanos(projected_debt).as_secs();
-
-        RateLimitDecision::Allowed {
-            limit: cfg.burst,
-            remaining,
-            reset_secs,
+    #[inline]
+    fn maybe_evict(&self, now_ns: u64) {
+        let should_check = LOCAL_EVICT_OPS.with(|c| {
+            let next = c.get().wrapping_add(1);
+            c.set(next);
+            next & 0xFFF == 0xFFF
+        });
+        if should_check {
+            if self.buckets.len() > 4096 {
+                self.buckets.retain(|_, tat| tat.load(Ordering::Relaxed) > now_ns);
+            }
+            if self.active_conns.len() > 4096 {
+                self.active_conns.retain(|_, c| c.load(Ordering::Relaxed) > 0);
+            }
         }
     }
 
@@ -170,6 +220,7 @@ impl GcraRateLimiter {
     }
 
     /// Pre-compiled variant of `acquire_connection` avoiding CIDR parsing.
+    #[inline]
     pub fn acquire_connection_compiled(
         &self,
         ip: IpAddr,
@@ -190,20 +241,38 @@ impl GcraRateLimiter {
         ip: IpAddr,
         cfg: &RateLimitConfig,
     ) -> std::result::Result<ConnectionPermit, String> {
-
-        let counter = self
-            .active_conns
-            .entry(ip)
-            .or_insert_with(|| Arc::new(AtomicU32::new(0)))
-            .clone();
+        let counter = if let Some(existing) = self.active_conns.get(&ip) {
+            existing.value().clone()
+        } else {
+            self.active_conns
+                .entry(ip)
+                .or_insert_with(|| Arc::new(AtomicU32::new(0)))
+                .clone()
+        };
 
         let prev = counter.fetch_add(1, Ordering::AcqRel);
         if prev >= cfg.max_concurrent_per_ip {
             counter.fetch_sub(1, Ordering::AcqRel);
+            drop(counter);
+            let now_ns = self.started_at.elapsed().as_nanos() as u64;
+            self.maybe_evict(now_ns);
             return Err(format!(
                 "Concurrent connection cap ({}) exceeded for {ip}",
                 cfg.max_concurrent_per_ip
             ));
+        }
+
+        let need_evict = LOCAL_EVICT_OPS.with(|c| {
+            let next = c.get().wrapping_add(1);
+            c.set(next);
+            next & 0xFFF == 0xFFF
+        });
+        if need_evict && self.active_conns.len() > 4096 {
+            let now_ns = self.started_at.elapsed().as_nanos() as u64;
+            self.active_conns.retain(|_, c| c.load(Ordering::Relaxed) > 0);
+            if self.buckets.len() > 4096 {
+                self.buckets.retain(|_, tat| tat.load(Ordering::Relaxed) > now_ns);
+            }
         }
 
         Ok(ConnectionPermit {

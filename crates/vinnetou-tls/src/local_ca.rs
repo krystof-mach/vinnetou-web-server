@@ -92,7 +92,7 @@ impl LocalCaManager {
 
         let (ca_cert, ca_cert_pem, ca_key, ca_key_pem) = Self::generate_root_ca(&config)?;
         std::fs::write(&cert_path, ca_cert_pem.as_bytes())?;
-        std::fs::write(&key_path, ca_key_pem.as_bytes())?;
+        write_private_key_secure(&key_path, ca_key_pem.as_bytes())?;
 
         Ok(Self {
             config,
@@ -474,4 +474,25 @@ fn random_serial() -> Result<SerialNumber> {
 
 fn escape_rdn(val: &str) -> String {
     val.replace(',', "\\,")
+}
+
+pub(crate) fn write_private_key_secure(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)
+    }
 }

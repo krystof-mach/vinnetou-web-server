@@ -1,0 +1,23 @@
+[Unit]
+Description=Vinnetou Web Server (High-Performance Rust Runtime)
+Documentation=https://github.com/krystof-mach/vinnetou-web-server
+After=network-online.target nss-lookup.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+RuntimeDirectory=vinnetou
+RuntimeDirectoryMode=0755
+LimitNOFILE=524288
+ExecStart=/usr/bin/vinnetou run -c /etc/vinnetou/vinnetou.toml
+ExecReload=/usr/bin/vinnetou reload -c /etc/vinnetou/vinnetou.toml
+Restart=on-failure
+RestartSec=2s
+TimeoutStartSec=30s
+TimeoutStopSec=35s
+KillMode=mixed
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

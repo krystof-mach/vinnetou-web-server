@@ -20,7 +20,7 @@ pub struct CompiledDirectoryRules {
 
 /// Lock-free cache mapping directory paths to compiled `.vinnetou.toml` / `.htaccess` overrides.
 pub struct DirectoryOverrideCache {
-    entries: ArcSwap<HashMap<PathBuf, CompiledDirectoryRules>>,
+    entries: ArcSwap<HashMap<PathBuf, Arc<CompiledDirectoryRules>>>,
 }
 
 impl Default for DirectoryOverrideCache {
@@ -60,25 +60,49 @@ impl DirectoryOverrideCache {
             return;
         };
         let mut next = (*self.entries.load_full()).clone();
+        let norm = normalize_dir(dir);
         if let Some(compiled) = load_dir_override(dir) {
-            next.insert(normalize_dir(dir), compiled);
+            let arc = Arc::new(compiled);
+            next.insert(dir.to_path_buf(), Arc::clone(&arc));
+            next.insert(norm, arc);
         } else {
-            next.remove(&normalize_dir(dir));
+            next.remove(dir);
+            next.remove(&norm);
         }
         self.entries.store(Arc::new(next));
     }
 
     /// Wait-free in-memory lookup for the nearest matching directory override (`zero disk I/O`).
-    pub fn lookup_for_path(&self, dir_path: &Path, root_dir: &Path) -> Option<CompiledDirectoryRules> {
+    pub fn lookup_for_path(
+        &self,
+        dir_path: &Path,
+        root_dir: &Path,
+    ) -> Option<Arc<CompiledDirectoryRules>> {
         let guard = self.entries.load();
         if guard.is_empty() {
             return None;
         }
+        // Fast lexical `&Path` walk first (zero syscalls, zero allocations)
+        let mut cur: &Path = dir_path;
+        loop {
+            if let Some(rules) = guard.get(cur) {
+                return Some(Arc::clone(rules));
+            }
+            if cur == root_dir {
+                break;
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent;
+        }
+
+        // Canonical fallback for symlinks or relative root mismatches
         let mut cursor = normalize_dir(dir_path);
         let root_norm = normalize_dir(root_dir);
         loop {
             if let Some(rules) = guard.get(&cursor) {
-                return Some(rules.clone());
+                return Some(Arc::clone(rules));
             }
             if cursor == root_norm {
                 break;
@@ -119,9 +143,11 @@ impl DirectoryOverrideCache {
     }
 }
 
-fn scan_dir_recursive(dir: &Path, map: &mut HashMap<PathBuf, CompiledDirectoryRules>) {
+fn scan_dir_recursive(dir: &Path, map: &mut HashMap<PathBuf, Arc<CompiledDirectoryRules>>) {
     if let Some(compiled) = load_dir_override(dir) {
-        map.insert(normalize_dir(dir), compiled);
+        let arc = Arc::new(compiled);
+        map.insert(dir.to_path_buf(), Arc::clone(&arc));
+        map.insert(normalize_dir(dir), arc);
     }
     if let Ok(read_dir) = std::fs::read_dir(dir) {
         for entry in read_dir.flatten() {

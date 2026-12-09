@@ -78,11 +78,13 @@ sudo sysctl --system
     - Default `keepalive_connections = 32` per upstream pool reuses persistent backend sockets and avoids TCP handshake overhead; increase for high-concurrency microservices backends.
 11. **Trusted Proxy Real-IP, `try_files`, Declarative CORS, Maintenance Mode & `X-Request-ID`**:
     - Set `server.trusted_proxies` (CIDR list) and `real_ip_header` (e.g. `"x-forwarded-for"` or `"cf-connecting-ip"`) so rate limits, WAF, auth allow/denylists, and access logs see verified client IPs. Use per-vhost `try_files`, `static_max_age_secs` / `immutable_assets`, `[vhosts.cors]`, and `[vhosts.maintenance]`; every response carries a correlation `X-Request-ID`.
+12. **Out-of-the-Box PHP (`[vhosts.php]`), Compression, `/metrics` Isolation & `bind_unused_global_ports`**:
+    - Enable `[vhosts.php] enabled = true` to auto-detect `php-fpm` or spawn managed `php-cgi` FastCGI workers (`.php` files on non-PHP vhosts return `403 Forbidden`). Keep `observability.prometheus.listen = "admin"` to restrict `/metrics` to `127.0.0.1:9090`, configure `content_security_policy` / `permissions_policy` under `[security.default_security_headers]`, and set `server.bind_unused_global_ports = false` if all vhosts define custom ports.
 
 ---
 
 ## 4. Verification & Self-Diagnostics
-Run Vinnetou's built-in config checker and concurrency benchmark before cutting over production traffic:
+Run Vinnetou's built-in config checker and concurrency benchmark (or benchmark any external HTTP/1.1 server via `--url`) before cutting over production traffic:
 ```bash
 vinnetou check -c vinnetou.toml
 vinnetou bench -c vinnetou.toml --requests 10000 --concurrency 64

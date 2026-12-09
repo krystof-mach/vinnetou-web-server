@@ -35,6 +35,7 @@ pub struct BackendNode {
     failures: AtomicU32,
     successes: AtomicU32,
     circuit: Mutex<CircuitState>,
+    half_open_probe: AtomicBool,
     idle_streams: Mutex<Vec<TcpStream>>,
 }
 
@@ -49,6 +50,7 @@ impl BackendNode {
             failures: AtomicU32::new(0),
             successes: AtomicU32::new(0),
             circuit: Mutex::new(CircuitState::Closed),
+            half_open_probe: AtomicBool::new(false),
             idle_streams: Mutex::new(Vec::new()),
         }
     }
@@ -80,15 +82,46 @@ impl BackendNode {
         if !self.enabled || !self.healthy.load(Ordering::Relaxed) {
             return false;
         }
+        let guard = self.circuit.lock();
+        match *guard {
+            CircuitState::Closed => true,
+            CircuitState::HalfOpen => !self.half_open_probe.load(Ordering::Relaxed),
+            CircuitState::Open(opened_at) => opened_at.elapsed() >= open_duration,
+        }
+    }
+
+    pub(crate) fn acquire_availability(&self, open_duration: Duration) -> Option<bool> {
+        if !self.enabled || !self.healthy.load(Ordering::Relaxed) {
+            return None;
+        }
         let mut guard = self.circuit.lock();
         match *guard {
-            CircuitState::Closed | CircuitState::HalfOpen => true,
+            CircuitState::Closed => Some(false),
+            CircuitState::HalfOpen => {
+                if self
+                    .half_open_probe
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    Some(true)
+                } else {
+                    None
+                }
+            }
             CircuitState::Open(opened_at) => {
                 if opened_at.elapsed() >= open_duration {
                     *guard = CircuitState::HalfOpen;
-                    true
+                    if self
+                        .half_open_probe
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        Some(true)
+                    } else {
+                        None
+                    }
                 } else {
-                    false
+                    None
                 }
             }
         }
@@ -104,6 +137,7 @@ impl BackendNode {
         if succ >= healthy_threshold.max(1) {
             self.healthy.store(true, Ordering::Relaxed);
             *self.circuit.lock() = CircuitState::Closed;
+            self.half_open_probe.store(false, Ordering::Release);
         }
     }
 
@@ -113,6 +147,7 @@ impl BackendNode {
         if fails >= failure_threshold.max(1) {
             if circuit_enabled {
                 *self.circuit.lock() = CircuitState::Open(Instant::now());
+                self.half_open_probe.store(false, Ordering::Release);
             } else {
                 self.healthy.store(false, Ordering::Relaxed);
             }
@@ -126,6 +161,7 @@ impl BackendNode {
             if succ >= healthy_threshold.max(1) {
                 self.healthy.store(true, Ordering::Relaxed);
                 *self.circuit.lock() = CircuitState::Closed;
+                self.half_open_probe.store(false, Ordering::Release);
             }
         } else {
             let fails = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
@@ -145,11 +181,15 @@ impl BackendNode {
 pub struct BackendLease {
     pub index: usize,
     pub node: Arc<BackendNode>,
+    pub is_probe: bool,
 }
 
 impl Drop for BackendLease {
     fn drop(&mut self) {
         self.node.active_conns.fetch_sub(1, Ordering::AcqRel);
+        if self.is_probe {
+            self.node.half_open_probe.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -196,26 +236,30 @@ impl UpstreamPoolRuntime {
         excluded: &[usize],
     ) -> Option<BackendLease> {
         let open_dur = Duration::from_secs(self.config.circuit_breaker.open_duration_secs.max(1));
-        let candidates: Vec<usize> = self
+        let candidates: Vec<(usize, bool)> = self
             .nodes
             .iter()
             .enumerate()
-            .filter(|(i, n)| !excluded.contains(i) && n.is_available(open_dur))
-            .map(|(i, _)| i)
+            .filter_map(|(i, n)| {
+                if excluded.contains(&i) {
+                    return None;
+                }
+                n.acquire_availability(open_dur).map(|probe| (i, probe))
+            })
             .collect();
 
         if candidates.is_empty() {
             return None;
         }
 
-        let chosen_idx = match self.config.strategy {
+        let (chosen_idx, is_probe) = match self.config.strategy {
             LoadBalanceStrategy::RoundRobin => {
                 let tick = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
                 candidates[tick % candidates.len()]
             }
             LoadBalanceStrategy::LeastConnections => *candidates
                 .iter()
-                .min_by_key(|&&i| self.nodes[i].active_connections())
+                .min_by_key(|&&(i, _)| self.nodes[i].active_connections())
                 .unwrap(),
             LoadBalanceStrategy::IpHash => {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -229,8 +273,8 @@ impl UpstreamPoolRuntime {
                 let mut picked = candidates[0];
                 for offset in 0..ring_len {
                     let idx = self.weighted_ring[(start + offset) % ring_len];
-                    if candidates.contains(&idx) {
-                        picked = idx;
+                    if let Some(&cand) = candidates.iter().find(|&&(ci, _)| ci == idx) {
+                        picked = cand;
                         break;
                     }
                 }
@@ -238,11 +282,18 @@ impl UpstreamPoolRuntime {
             }
         };
 
+        for &(ci, probe) in &candidates {
+            if ci != chosen_idx && probe {
+                self.nodes[ci].half_open_probe.store(false, Ordering::Release);
+            }
+        }
+
         let node = self.nodes[chosen_idx].clone();
         node.active_conns.fetch_add(1, Ordering::AcqRel);
         Some(BackendLease {
             index: chosen_idx,
             node,
+            is_probe,
         })
     }
 
@@ -259,38 +310,44 @@ impl UpstreamPoolRuntime {
                 continue;
             }
             let addr = node.address.clone();
-            let ok = match tokio::time::timeout(timeout, TcpStream::connect(&addr)).await {
-                Ok(Ok(mut stream)) => {
-                    if matches!(
-                        self.config.protocol,
-                        vinnetou_config::UpstreamProtocol::Http1
-                            | vinnetou_config::UpstreamProtocol::Http2
-                            | vinnetou_config::UpstreamProtocol::WebSocket
-                    ) {
-                        let probe = format!(
-                            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-                        );
-                        if stream.write_all(probe.as_bytes()).await.is_ok() {
-                            let mut buf = [0u8; 64];
-                            if let Ok(n) = stream.read(&mut buf).await {
-                                let head = String::from_utf8_lossy(&buf[..n]);
-                                head.starts_with("HTTP/1.")
-                                    && (head.contains(" 200 ")
-                                        || head.contains(" 204 ")
-                                        || head.contains(" 301 ")
-                                        || head.contains(" 302 "))
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        true
+            let is_http_proto = matches!(
+                self.config.protocol,
+                vinnetou_config::UpstreamProtocol::Http1
+                    | vinnetou_config::UpstreamProtocol::Http2
+                    | vinnetou_config::UpstreamProtocol::WebSocket
+            );
+            let probe_fut = async {
+                let mut stream = TcpStream::connect(&addr).await.map_err(|_| ())?;
+                if !is_http_proto {
+                    return Ok::<bool, ()>(true);
+                }
+                let probe = format!(
+                    "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(probe.as_bytes()).await.map_err(|_| ())?;
+                let mut buf = [0u8; 256];
+                let mut filled = 0usize;
+                while filled < buf.len() {
+                    let n = stream.read(&mut buf[filled..]).await.map_err(|_| ())?;
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                    if buf[..filled].windows(2).any(|w| w == b"\r\n") {
+                        break;
                     }
                 }
-                _ => false,
+                let head = String::from_utf8_lossy(&buf[..filled]);
+                let ok = head.starts_with("HTTP/1.")
+                    && (head.contains(" 200 ")
+                        || head.contains(" 204 ")
+                        || head.contains(" 301 ")
+                        || head.contains(" 302 "));
+                Ok(ok)
             };
+            let ok = tokio::time::timeout(timeout, probe_fut)
+                .await
+                .is_ok_and(|res| res == Ok(true));
             node.mark_health(
                 ok,
                 self.config.health_check.healthy_threshold,
@@ -353,6 +410,14 @@ impl BalancerRegistry {
     ) -> HashMap<String, Arc<UpstreamPoolRuntime>> {
         let mut fastcgi_upstreams = std::collections::HashSet::new();
         for vh in vhosts {
+            if vh.php.enabled {
+                if let Some(ref addr) = vh.php.fastcgi_addr {
+                    let t = addr.trim();
+                    if !t.is_empty() {
+                        fastcgi_upstreams.insert(t);
+                    }
+                }
+            }
             for rt in &vh.routes {
                 if let RouteHandlerConfig::FastCgi { upstream, .. } = &rt.handler {
                     fastcgi_upstreams.insert(upstream.as_str());

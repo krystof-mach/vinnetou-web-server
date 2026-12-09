@@ -2,12 +2,15 @@
 //! Vinnetou Reverse Proxy, Load Balancer, WebSocket tunneling, and FastCGI/SCGI/uWSGI client.
 
 pub mod balancer;
+pub mod embedded_php;
 pub mod fastcgi;
 pub mod http_proxy;
+pub mod php_runtime;
 
 pub use balancer::{
     BackendLease, BackendNode, BalancerRegistry, CircuitState, UpstreamPoolRuntime,
 };
+pub use embedded_php::execute_embedded_php;
 pub use fastcgi::{
     build_fastcgi_request_stream, decode_fastcgi_records, encode_fastcgi_name_value,
     encode_fastcgi_record, encode_scgi_request, encode_uwsgi_packet, execute_fastcgi,
@@ -15,9 +18,10 @@ pub use fastcgi::{
     FastCgiOutput,
 };
 pub use http_proxy::{
-    forward_http_request, is_websocket_upgrade, parse_http1_response, tunnel_websocket,
-    ProxiedResponse,
+    connect_websocket_upstream, forward_http_request, is_websocket_upgrade, parse_http1_response,
+    tunnel_websocket, ProxiedResponse,
 };
+pub use php_runtime::{detect_php_runtime, PhpRuntimeManager, PhpRuntimeStatus};
 
 #[cfg(test)]
 mod tests {
@@ -307,5 +311,81 @@ mod tests {
         assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
         backend.abort();
+    }
+
+    #[test]
+    fn embedded_php_executes_templates_superglobals_arrays_functions_and_sandboxing() {
+        let dir = tempfile::tempdir().unwrap();
+        let www = dir.path().join("www");
+        std::fs::create_dir_all(&www).unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "OUTSIDE_ROOT_SECRET").unwrap();
+        std::fs::write(
+            www.join("helper.php"),
+            "<?php function greet($who) { return 'Hello, ' . htmlspecialchars($who); } ?>",
+        )
+        .unwrap();
+
+        let main_php = www.join("app.php");
+        std::fs::write(
+            &main_php,
+            r#"<?php
+require_once 'helper.php';
+header('X-Custom: Vinnetou');
+http_response_code(201);
+$name = $_GET['user'] ?? 'Guest';
+$items = ['alpha', 'beta'];
+$items[] = $_POST['extra'] ?? 'gamma';
+?><div data-msg="<?= greet($name) ?>"><?php
+foreach ($items as $k => $v) {
+    echo "$k:$v;";
+}
+echo json_encode(['ver' => phpversion(), 'ok' => true]);
+?></div>"#,
+        )
+        .unwrap();
+
+        let mut params = BTreeMap::new();
+        params.insert(
+            "SCRIPT_FILENAME".into(),
+            main_php.to_string_lossy().into_owned(),
+        );
+        params.insert("DOCUMENT_ROOT".into(), www.to_string_lossy().into_owned());
+        params.insert("QUERY_STRING".into(), "user=<b>Krystof</b>".into());
+        params.insert(
+            "CONTENT_TYPE".into(),
+            "application/x-www-form-urlencoded".into(),
+        );
+
+        let resp = execute_embedded_php(&params, b"extra=delta").unwrap();
+        assert_eq!(resp.status, 201);
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(k, v)| k == "x-custom" && v == "Vinnetou"));
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(
+            body.contains("<div data-msg=\"Hello, &lt;b&gt;Krystof&lt;/b&gt;\">"),
+            "{body}"
+        );
+        assert!(body.contains("0:alpha;1:beta;2:delta;"), "{body}");
+        assert!(body.contains("8.3.0-vinnetou-embedded"), "{body}");
+
+        // Path traversal outside DOCUMENT_ROOT must be rejected
+        let trav = www.join("trav.php");
+        std::fs::write(&trav, "<?php require '../secret.txt'; ?>").unwrap();
+        params.insert(
+            "SCRIPT_FILENAME".into(),
+            trav.to_string_lossy().into_owned(),
+        );
+        assert!(execute_embedded_php(&params, b"").is_err());
+
+        // Infinite loop protection stops cleanly at step limit
+        let inf = www.join("inf.php");
+        std::fs::write(&inf, "<?php while (true) {} ?>").unwrap();
+        params.insert(
+            "SCRIPT_FILENAME".into(),
+            inf.to_string_lossy().into_owned(),
+        );
+        assert!(execute_embedded_php(&params, b"").is_err());
     }
 }

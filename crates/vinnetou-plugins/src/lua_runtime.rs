@@ -2,7 +2,7 @@
 //! Pure-Rust embedded Lua plugin and inline route scripting runtime powered by `piccolo`.
 
 use parking_lot::Mutex;
-use piccolo::{Callback, CallbackReturn, Closure, Executor, Function, Lua, Table, Value};
+use piccolo::{Callback, CallbackReturn, Closure, Executor, Fuel, Function, Lua, StashedExecutor, Table, Value};
 use std::sync::Arc;
 use vinnetou_core::{Result, VinnetouError};
 use vinnetou_sdk::{
@@ -171,9 +171,13 @@ impl LuaPluginRunner {
                     Callback::from_fn(&ctx, move |ctx, _exec, mut stack| {
                         let (location, status): (String, Option<i64>) = stack.consume(ctx)?;
                         let mut guard = st_redir.lock();
+                        let code = status
+                            .and_then(|s| u16::try_from(s).ok())
+                            .filter(|c| (100..=599).contains(c))
+                            .unwrap_or(302);
                         guard.decision = Some(HookDecision::Redirect {
                             location,
-                            status: status.unwrap_or(302) as u16,
+                            status: code,
                         });
                         Ok(CallbackReturn::Return)
                     }),
@@ -187,8 +191,12 @@ impl LuaPluginRunner {
                     Callback::from_fn(&ctx, move |ctx, _exec, mut stack| {
                         let (status, body): (i64, String) = stack.consume(ctx)?;
                         let mut guard = st_resp.lock();
+                        let code = u16::try_from(status)
+                            .ok()
+                            .filter(|c| (100..=599).contains(c))
+                            .unwrap_or(200);
                         guard.decision = Some(HookDecision::ImmediateResponse(
-                            HttpResponseContext::text(status as u16, body),
+                            HttpResponseContext::text(code, body),
                         ));
                         Ok(CallbackReturn::Return)
                     }),
@@ -202,8 +210,12 @@ impl LuaPluginRunner {
                     Callback::from_fn(&ctx, move |ctx, _exec, mut stack| {
                         let (status, reason): (i64, Option<String>) = stack.consume(ctx)?;
                         let mut guard = st_deny.lock();
+                        let code = u16::try_from(status)
+                            .ok()
+                            .filter(|c| (100..=599).contains(c))
+                            .unwrap_or(403);
                         guard.decision = Some(HookDecision::Deny {
-                            status: status as u16,
+                            status: code,
                             reason: reason.unwrap_or_else(|| "Denied by Lua script".into()),
                         });
                         Ok(CallbackReturn::Return)
@@ -218,7 +230,10 @@ impl LuaPluginRunner {
                     Callback::from_fn(&ctx, move |ctx, _exec, mut stack| {
                         let msg: String = stack.consume(ctx)?;
                         tracing::info!("Lua plugin log: {}", msg);
-                        st_log.lock().logs.push(msg);
+                        let mut guard = st_log.lock();
+                        if guard.logs.len() < 64 {
+                            guard.logs.push(msg);
+                        }
                         Ok(CallbackReturn::Return)
                     }),
                 )?;
@@ -239,8 +254,8 @@ impl LuaPluginRunner {
             })
             .map_err(|e| VinnetouError::Plugin(format!("Lua compile/setup error: {e}")))?;
 
-        lua.execute::<()>(&top_exec)
-            .map_err(|e| VinnetouError::Plugin(format!("Lua runtime error: {e}")))?;
+        const DEFAULT_LUA_FUEL: i32 = 200_000;
+        execute_lua_bounded(&mut lua, &top_exec, DEFAULT_LUA_FUEL)?;
 
         // If script defined `on_request` or `on_response` function, invoke it automatically
         let hook_fn_name = if is_response_stage {
@@ -262,8 +277,7 @@ impl LuaPluginRunner {
             .map_err(|e| VinnetouError::Plugin(format!("Lua hook lookup error: {e}")))?;
 
         if let Some(fn_exec) = maybe_fn_exec {
-            lua.execute::<()>(&fn_exec)
-                .map_err(|e| VinnetouError::Plugin(format!("Lua {hook_fn_name} error: {e}")))?;
+            execute_lua_bounded(&mut lua, &fn_exec, DEFAULT_LUA_FUEL)?;
         }
 
         // Also check if `Function::from` or table modifications occurred
@@ -282,6 +296,31 @@ impl LuaPluginRunner {
 
         Ok(HookDecision::Continue)
     }
+}
+
+fn execute_lua_bounded(
+    lua: &mut Lua,
+    executor: &StashedExecutor,
+    mut remaining_budget: i32,
+) -> Result<()> {
+    const STEP_FUEL: i32 = 4096;
+    loop {
+        if remaining_budget <= 0 {
+            return Err(VinnetouError::Plugin(
+                "Lua plugin exceeded instruction fuel limit".into(),
+            ));
+        }
+        let slice = remaining_budget.min(STEP_FUEL);
+        let mut fuel = Fuel::with(slice);
+        let finished = lua.enter(|ctx| ctx.fetch(executor).step(ctx, &mut fuel));
+        let used = slice.saturating_sub(fuel.remaining().max(0)).max(1);
+        remaining_budget -= used;
+        if finished {
+            break;
+        }
+    }
+    lua.try_enter(|ctx| ctx.fetch(executor).take_result::<()>(ctx)?)
+        .map_err(|e| VinnetouError::Plugin(format!("Lua runtime error: {e}")))
 }
 
 #[allow(dead_code)]

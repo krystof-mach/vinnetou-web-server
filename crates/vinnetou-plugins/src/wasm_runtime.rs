@@ -9,13 +9,16 @@ use vinnetou_sdk::{
     HttpRequestContext, HttpResponseContext, PluginManifest, WasmAbiEnvelope, WasmAbiResult,
     WASM_ABI_VERSION,
 };
-use wasmi::{Caller, Config, Engine, Func, Linker, Module, Store};
+use wasmi::{Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 const DEFAULT_WASM_FUEL: u64 = 2_000_000;
+const MAX_WASM_ABI_OUT: usize = 4 * 1024 * 1024;
+const MAX_WASM_LINEAR_MEMORY: usize = 16 * 1024 * 1024;
 
 struct WasmHostState {
     plugin_id: String,
     logs: Vec<String>,
+    limits: StoreLimits,
 }
 
 /// Compiled WebAssembly plugin module ready for thread-safe isolated invocations.
@@ -24,6 +27,7 @@ pub struct WasmPluginInstance {
     pub manifest: PluginManifest,
     engine: Engine,
     module: Module,
+    linker: Linker<WasmHostState>,
     pub settings: Value,
 }
 
@@ -44,15 +48,44 @@ impl WasmPluginInstance {
             ))
         })?;
 
+        let mut linker = Linker::<WasmHostState>::new(&engine);
+        let _ = linker.func_wrap(
+            "env",
+            "vinnetou_log",
+            |mut caller: Caller<'_, WasmHostState>, ptr: i32, len: i32| {
+                if ptr >= 0 && len > 0 && (len as usize) <= 4096 {
+                    if let Some(wasmi::Extern::Memory(mem)) = caller.get_export("memory") {
+                        let start = ptr as usize;
+                        if let Some(end) = start.checked_add(len as usize) {
+                            let data = mem.data(&caller);
+                            if end <= data.len() {
+                                let msg = String::from_utf8_lossy(&data[start..end]).into_owned();
+                                tracing::info!(
+                                    plugin_id = %caller.data().plugin_id,
+                                    "Wasm plugin log: {}",
+                                    msg
+                                );
+                                let logs = &mut caller.data_mut().logs;
+                                if logs.len() < 64 {
+                                    logs.push(msg);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        );
+
         Ok(Self {
             manifest,
             engine,
             module,
+            linker,
             settings,
         })
     }
 
-    /// Executes a `HookStage` inside an isolated `wasmi::Store` bounded by execution fuel.
+    /// Executes a `HookStage` inside an isolated `wasmi::Store` bounded by execution fuel and memory limits.
     pub fn execute_hook(
         &self,
         stage: HookStage,
@@ -63,42 +96,28 @@ impl WasmPluginInstance {
             return Ok(HookDecision::Continue);
         }
 
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(MAX_WASM_LINEAR_MEMORY)
+            .table_elements(16_384)
+            .instances(4)
+            .tables(4)
+            .memories(2)
+            .build();
         let mut store = Store::new(
             &self.engine,
             WasmHostState {
                 plugin_id: self.manifest.id.clone(),
                 logs: Vec::new(),
+                limits,
             },
         );
+        store.limiter(|s| &mut s.limits);
         store
             .set_fuel(DEFAULT_WASM_FUEL)
             .map_err(|e| VinnetouError::Plugin(format!("Failed to set Wasm fuel: {e}")))?;
 
-        let mut linker = Linker::<WasmHostState>::new(&self.engine);
-        let log_fn = Func::wrap(
-            &mut store,
-            |mut caller: Caller<'_, WasmHostState>, ptr: i32, len: i32| {
-                if ptr >= 0 && len > 0 {
-                    if let Some(wasmi::Extern::Memory(mem)) = caller.get_export("memory") {
-                        let start = ptr as usize;
-                        let end = start.saturating_add(len as usize);
-                        let data = mem.data(&caller);
-                        if end <= data.len() {
-                            let msg = String::from_utf8_lossy(&data[start..end]).into_owned();
-                            tracing::info!(
-                                plugin_id = %caller.data().plugin_id,
-                                "Wasm plugin log: {}",
-                                msg
-                            );
-                            caller.data_mut().logs.push(msg);
-                        }
-                    }
-                }
-            },
-        );
-        let _ = linker.define("env", "vinnetou_log", log_fn);
-
-        let instance = linker
+        let instance = self
+            .linker
             .instantiate(&mut store, &self.module)
             .map_err(|e| VinnetouError::Plugin(format!("Wasm instantiate error: {e}")))?
             .start(&mut store)
@@ -140,12 +159,19 @@ impl WasmPluginInstance {
                 return Ok(HookDecision::Continue);
             }
 
-            let mut out_buf = vec![0u8; out_len as usize];
-            memory
-                .read(&store, out_ptr as usize, &mut out_buf)
-                .map_err(|e| VinnetouError::Plugin(format!("Wasm memory read failed: {e}")))?;
+            let start = out_ptr as usize;
+            let len = out_len as usize;
+            let mem_data = memory.data(&store);
+            let Some(end) = start.checked_add(len) else {
+                return Err(VinnetouError::Plugin("Wasm ABI output pointer overflow".into()));
+            };
+            if len > MAX_WASM_ABI_OUT || end > mem_data.len() {
+                return Err(VinnetouError::Plugin(format!(
+                    "Wasm ABI output length {len} exceeds linear memory or 4 MiB cap"
+                )));
+            }
 
-            let abi_res: WasmAbiResult = decode_abi_message(&out_buf)
+            let abi_res: WasmAbiResult = decode_abi_message(&mem_data[start..end])
                 .map_err(|e| VinnetouError::Plugin(format!("Invalid Wasm ABI result: {e}")))?;
             return Ok(abi_res.decision);
         }
